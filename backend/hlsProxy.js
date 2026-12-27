@@ -77,6 +77,22 @@ export async function handleHlsProxyIndex(req, res) {
 
     const playlistText = await upstreamRes.text();
     const finalUrl = upstreamRes.url || requestedUrl;
+    let parentAuthKey = '';
+    let parentHost = '';
+    try {
+      const parsedFinal = new URL(finalUrl);
+      parentAuthKey = parsedFinal.searchParams.get('auth_key') || '';
+      parentHost = parsedFinal.hostname.toLowerCase();
+    } catch {}
+
+    const resolveAssetUrl = rawRef => {
+      const resolved = new URL(rawRef, finalUrl);
+      if (parentAuthKey && resolved.hostname.toLowerCase() === parentHost && !resolved.searchParams.has('auth_key')) {
+        resolved.searchParams.set('auth_key', parentAuthKey);
+      }
+      return resolved.toString();
+    };
+
     const now = Date.now();
     cleanExpiredSegments(now);
 
@@ -97,21 +113,37 @@ export async function handleHlsProxyIndex(req, res) {
         continue;
       }
 
+      // 同步 akiralereal/iptv：改写 #EXT-X-MEDIA（如四川卫视4K独立音轨）、#EXT-X-KEY、#EXT-X-MAP 的 URI 属性
+      if (line.startsWith('#EXT-X-MEDIA') || line.startsWith('#EXT-X-KEY') || line.startsWith('#EXT-X-MAP')) {
+        const isPlaylistTag = line.startsWith('#EXT-X-MEDIA');
+        const updatedLine = rawLine.replace(/URI="([^"]+)"/gi, (_, uri) => {
+          const absUrl = resolveAssetUrl(uri);
+          if (isPlaylistTag || /\.m3u8(\?|$)/i.test(absUrl)) {
+            return `URI="/stream/proxy/${sourceId}/index.m3u8?url=${encodeURIComponent(absUrl)}"`;
+          }
+          const segKey = generateSegKey(absUrl);
+          segmentCache.set(segKey, { url: absUrl, headers, expires: now + SEGMENT_TTL_MS });
+          return `URI="/stream/proxy/${sourceId}/segment/${segKey}"`;
+        });
+        rewrittenLines.push(updatedLine);
+        continue;
+      }
+
       if (line.startsWith('#')) {
         rewrittenLines.push(rawLine);
         continue;
       }
 
-      // Handle child variant playlist
+      // Handle child variant playlist (including extensionless variant playlists)
       if (isVariantNext) {
         isVariantNext = false;
-        const absoluteVariantUrl = new URL(line, finalUrl).toString();
+        const absoluteVariantUrl = resolveAssetUrl(line);
         rewrittenLines.push(`/stream/proxy/${sourceId}/index.m3u8?url=${encodeURIComponent(absoluteVariantUrl)}`);
         continue;
       }
 
       // Handle media segment
-      const absoluteSegmentUrl = new URL(line, finalUrl).toString();
+      const absoluteSegmentUrl = resolveAssetUrl(line);
       const segKey = generateSegKey(absoluteSegmentUrl);
 
       segmentCache.set(segKey, {

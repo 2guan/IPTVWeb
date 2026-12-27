@@ -129,6 +129,153 @@ function normalizeSourceId(value) {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
+const CATEGORY_SYNONYMS = Object.freeze({
+  'cctv': '央视',
+  'cntv': '央视',
+  'cgtn': '央视',
+  '中央台': '央视',
+  '央视台': '央视',
+  '央视': '央视',
+  '地方卫视': '卫视',
+  '各省卫视': '卫视',
+  '省级卫视': '卫视',
+  '卫视': '卫视',
+  '4k': '4K',
+  '8k': '4K',
+  'uhd': '4K',
+  '2160p': '4K',
+  '超高清': '4K',
+  '超清': '4K',
+  '港台': '港澳台',
+  '香港': '港澳台',
+  '澳门': '港澳台',
+  '台湾': '港澳台',
+  '港澳台': '港澳台',
+  'hk': '港澳台',
+  'tw': '港澳台',
+  '日本': '日本',
+  'jp': '日本',
+  '韩国': '韩国',
+  'kr': '韩国',
+  '国际': '国际',
+  '海外': '国际',
+  '境外': '国际',
+  'world': '国际',
+  'global': '国际',
+  'international': '国际',
+  '体育': '体育',
+  '体育赛事': '体育',
+  '赛事': '体育',
+  '解说': '体育',
+  '电影': '电影',
+  '影院': '电影',
+  '影视': '电影',
+  '影视轮播': '电影',
+  '影音剧场': '电影',
+  '电影在线': '电影',
+  '少儿': '少儿',
+  '儿童': '少儿',
+  '卡通': '少儿',
+  '动漫': '少儿',
+  '纪录': '纪录',
+  '记录': '纪录',
+  '求索': '纪录',
+  '动物世界': '纪录',
+  '景区': '景区',
+  '风景': '景区',
+  '旅游': '景区',
+  '直播中国': '景区',
+  '慢直播': '景区',
+  '音乐': '音乐',
+  'mtv': '音乐',
+  'mv': '音乐',
+  '广播': '广播',
+  '电台': '广播',
+  'fm': '广播',
+  'radio': '广播',
+  '游戏': '游戏',
+  '电竞': '游戏',
+  'game': '游戏',
+  '教育': '教育',
+  '其他': '其它',
+  '其它': '其它',
+  '未分类': '其它',
+  '杂货': '其它',
+  '特色': '其它',
+});
+
+const PROVINCE_NAMES = new Set([
+  '北京', '上海', '天津', '重庆', '河北', '山西', '辽宁', '吉林', '黑龙江',
+  '江苏', '浙江', '安徽', '福建', '江西', '山东', '河南', '湖北', '湖南',
+  '广东', '海南', '四川', '贵州', '云南', '陕西', '甘肃', '青海', '内蒙古',
+  '广西', '西藏', '宁夏', '新疆'
+]);
+
+const KNOWN_CATEGORY_VALUES = new Set([...Object.values(CATEGORY_SYNONYMS), ...PROVINCE_NAMES, '直播', '春晚', '地方']);
+
+function stripCategoryNoise(raw) {
+  return String(raw ?? '')
+    .replace(/[\u{1F1E6}-\u{1F1FF}]/gu, '') // flag emojis
+    .replace(/[「」『』【】\[\]()（）]/g, ' ')
+    .replace(/[•·●▪►]/g, ' ')
+    .replace(/^[\s\-_/]+|[\s\-_/]+$/g, '')
+    .trim();
+}
+
+function mapSingleCategoryToken(token) {
+  let text = stripCategoryNoise(token);
+  if (!text) return '';
+  text = text.replace(/\s+/g, '');
+  const lower = text.toLowerCase();
+  if (CATEGORY_SYNONYMS[lower]) return CATEGORY_SYNONYMS[lower];
+  if (PROVINCE_NAMES.has(text)) return text;
+
+  // Strip trailing noise suffixes like 频道 / 专版 / 系列 / 本地 / 合集 / 线路 / 移动
+  const stripped = text.replace(/(?:频道|专版|系列|本地|合集|线路|移动|电信|联通|ipv[46]|高清|超清)$/i, '');
+  if (stripped) {
+    const strippedLower = stripped.toLowerCase();
+    if (CATEGORY_SYNONYMS[strippedLower]) return CATEGORY_SYNONYMS[strippedLower];
+    if (PROVINCE_NAMES.has(stripped)) return stripped;
+    // Strip trailing P tag left over from e.g. 港澳台「P」
+    const noP = stripped.replace(/p$/i, '');
+    if (noP && CATEGORY_SYNONYMS[noP.toLowerCase()]) return CATEGORY_SYNONYMS[noP.toLowerCase()];
+    text = stripped;
+  }
+
+  return text;
+}
+
+/**
+ * Deterministic post-normalization for LLM-optimized category names.
+ * Prevents drift like "4K" vs "4K频道", "央视" vs "央视频道", "其他" vs "其它",
+ * and hyphenated variants like "体育-今天", "央视-高清", "卫视-4K".
+ */
+export function normalizeOptimizedCategory(rawCategory, channelName = '') {
+  const raw = String(rawCategory ?? '').trim();
+  if (!raw) return '其它';
+  if (raw.toLowerCase() === 'delete') return 'delete';
+
+  // Preserve clean exact match fast-path
+  const directLower = raw.toLowerCase();
+  if (CATEGORY_SYNONYMS[directLower]) return CATEGORY_SYNONYMS[directLower];
+
+  // Clean decorative symbols & brackets first
+  const cleaned = stripCategoryNoise(raw);
+  if (!cleaned) return '其它';
+
+  // Handle hyphen / underscore / slash separated categories (e.g. 体育-今天, 央视-高清, 卫视-4K)
+  if (/[\-_/\s]+/.test(cleaned)) {
+    const parts = cleaned.split(/[\-_/\s]+/).map(p => mapSingleCategoryToken(p)).filter(Boolean);
+    if (parts.includes('4K')) return '4K';
+    const known = parts.find(p => KNOWN_CATEGORY_VALUES.has(p));
+    if (known) return known;
+    if (parts.length > 0) return parts[0];
+  }
+
+  const mapped = mapSingleCategoryToken(cleaned);
+  return mapped || '其它';
+}
+
 function saveOptimizedResults(items, replaceSourceIds = []) {
   if (!Array.isArray(items)) return 0;
 
@@ -176,7 +323,7 @@ function saveOptimizedResults(items, replaceSourceIds = []) {
     rowsBySourceId.set(sourceKey, {
       id: sourceId,
       name: item.name,
-      category: item.category
+      category: normalizeOptimizedCategory(item.category, item.name)
     });
   }
 
@@ -191,7 +338,7 @@ function saveOptimizedResults(items, replaceSourceIds = []) {
     rowsBySourceId.set(sourceKey, {
       id: orig.id,
       name: orig.name,
-      category: orig.category
+      category: normalizeOptimizedCategory(orig.category, orig.name)
     });
   }
 

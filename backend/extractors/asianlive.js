@@ -62,13 +62,12 @@ export async function extractAsianLive() {
   // 3. 官方验证直连频道 (FAST 与官方直连)
   const fixedSources = [
     { name: '耀才财经', category: '港澳台', url: 'https://v3.mediacast.hk/webcast/bshdlive-pc/playlist.m3u8', logo: 'https://gcore.jsdelivr.net/gh/taksssss/tv@main/icon/耀才财经.png' },
-    { name: '面包台', category: '港澳台', url: 'https://video.bread-tv.com:8091/hls-live24/online/index.m3u8', logo: 'https://gcore.jsdelivr.net/gh/taksssss/tv@main/icon/面包台.png' },
     { name: '大立电视台', category: '港澳台', url: 'http://www.dalitv.com.tw:4568/live/dali/index.m3u8', logo: 'https://gcore.jsdelivr.net/gh/taksssss/tv@main/icon/大立电视台.png' },
-    { name: 'Pet Club TV', category: '国际', url: 'https://petclub-samsungaus.amagi.tv/playlist.m3u8', logo: '' },
+    { name: 'Pet Club TV', category: '国际', url: 'https://petclub-samsungaus.amagi.tv/playlist1080p.m3u8', logo: '' },
     { name: 'WildEarth', category: '国际', url: 'https://wildearth-plex.amagi.tv/masterR1080p.m3u8', logo: '' },
     { name: 'Love Nature 4K', category: '国际', url: 'https://pb-ehs1glsha1juy.akamaized.net/v1/manifest/3722c60a815c199d9c0ef36c5b73da68a62b09d1/pb-ehs1glsha1juy/f2141f37-1f48-475b-ba54-b9efb62346db/0.m3u8', logo: '' },
     { name: 'CGTN Documentary', category: '央视', url: 'https://english-livebkali.cgtn.com/live/doccgtn.m3u8', logo: 'https://gcore.jsdelivr.net/gh/taksssss/tv@main/icon/CGTN纪录.png' },
-    { name: 'CNA', category: '国际', url: 'https://d2e1asnsl7br7b.cloudfront.net/7782e205e72f43aeb4a48ec97f66ebbe/index.m3u8', logo: '' },
+    { name: 'CNA', category: '国际', url: 'https://d2e1asnsl7br7b.cloudfront.net/7782e205e72f43aeb4a48ec97f66ebbe/index_5.m3u8', logo: '' },
     { name: 'Reuters', category: '国际', url: 'https://dbrb49pjoymg4.cloudfront.net/manifest/3fec3e5cac39a52b2132f9c66c83dae043dc17d4/prod_default_xumo-ams-aws/e7493ea5-5c1c-4d7a-a3f7-e95516048ad8/3.m3u8', logo: '' },
     { name: 'France 24 Français', category: '国际', url: 'https://live.france24.com/hls/live/2037179-b/F24_FR_HI_HLS/master_5000.m3u8', logo: '' },
     { name: 'France 24 English', category: '国际', url: 'https://live.france24.com/hls/live/2037218-b/F24_EN_HI_HLS/master_5000.m3u8', logo: '' },

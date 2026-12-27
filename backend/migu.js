@@ -51,9 +51,49 @@ function getRateTypeLabel(rateType) {
     3: '高清/720p',
     4: '蓝光/1080p',
     7: '原画/1080p+',
-    9: '尝试原画/4K'
+    8: '超清4K (投屏专享)',
+    9: '4K 臻享超高清'
   };
   return labels[Number(rateType)] || `未知(${rateType})`;
+}
+
+// 2026-12-15 实测：带 appCode 会被咪咕拒绝（BLACK_APP_OR_TERMINAL），默认不带 appCode；
+// 若某频道反而要求携带 appCode，自动切换重试一次并按 pid 缓存 6 小时。
+const miguAppCodeUntil = new Map();
+const MIGU_APP_CODE_TTL = 6 * 60 * 60 * 1000;
+
+function isSafeHeaderValue(value) {
+  return /^[\x21-\x7e]+$/.test(value);
+}
+
+function cleanMiguAccount(userId, token) {
+  const uid = String(userId ?? '').trim();
+  const tok = String(token ?? '').trim();
+  if ((uid && !isSafeHeaderValue(uid)) || (tok && !isSafeHeaderValue(tok))) {
+    return { userId: '', token: '', invalidChars: true };
+  }
+  return { userId: uid, token: tok, invalidChars: false };
+}
+
+function castTierFromResponse(data) {
+  const got = parseInt(data?.body?.urlInfo?.rateType, 10);
+  const list = data?.body?.ottMediaFiles;
+  if (!Array.isArray(list)) return null;
+  const hits = list.filter(item => {
+    const rt = parseInt(item?.rateType, 10);
+    const desc = String(item?.rateDesc || '');
+    return rt !== got && /投屏/.test(desc) && (rt === 8 || /4K|2160|超清/i.test(desc));
+  });
+  const hit = hits[hits.length - 1];
+  return hit ? { rateType: parseInt(hit.rateType, 10), rateDesc: hit.rateDesc || getRateTypeLabel(parseInt(hit.rateType, 10)) } : null;
+}
+
+function isCastAccepted(castResp, cast) {
+  const info = castResp?.body?.urlInfo;
+  if (castResp?.rid !== 'SUCCESS' || !info?.url) return false;
+  if (parseInt(info.rateType, 10) !== cast.rateType) return false;
+  if ((parseInt(info.trySeeDuration, 10) || 0) > 0) return false;
+  return true;
 }
 
 async function fetchJson(url, options = {}, timeoutMs = 8000) {
@@ -495,14 +535,14 @@ function getSignedAndroidUrl(rawUrl, pid, rateType, userId) {
   return `${rawUrl}&ddCalcu=${ddCalcu.join('')}${DD_SUFFIX}`;
 }
 
-function buildPlayHeaders(pid, userId, token, rateType) {
+function buildPlayHeaders(pid, userId, token, rateType, useAppCode = false) {
   const headers = {
     AppVersion: ANDROID_APP_VERSION_HEADER,
     TerminalId: 'android',
     'X-UP-CLIENT-CHANNEL-ID': ANDROID_CHANNEL_ID
   };
 
-  if (pid !== '641886683' && pid !== '641886773') {
+  if (useAppCode) {
     headers.appCode = 'miguvideo_default_android';
   }
   if (String(rateType) !== '2' && userId && token) {
@@ -514,8 +554,12 @@ function buildPlayHeaders(pid, userId, token, rateType) {
 }
 
 async function requestMiguPlayUrl(pid, requestedRateType, config, options = {}) {
-  const userId = config.userId || '';
-  const token = config.token || '';
+  const cleaned = cleanMiguAccount(config.userId, config.token);
+  if (cleaned.invalidChars) {
+    console.warn('[Migu] UserId 或 Token 含非法请求头字符（换行/中文/空格），本次按游客请求');
+  }
+  const userId = cleaned.userId;
+  const token = cleaned.token;
   const strictRate = options.strictRate === true;
   const requestedRate = Number(requestedRateType || config.rateType || 3);
   let rateType = requestedRate;
@@ -527,8 +571,14 @@ async function requestMiguPlayUrl(pid, requestedRateType, config, options = {}) 
   const h265 = config.enableH265 ? '&h265N=true' : '';
   const hdr = config.enableHdr ? '&4kvivid=true&2Kvivid=true&vivid=2' : '';
   const attempts = [];
+  const baseKey = `${pid}:${ANDROID_APP_VERSION_HEADER}:${userId && token ? 'login' : 'guest'}`;
+  let switchedKey = null;
+  let switchedMode = false;
 
-  async function requestWithRate(nextRateType, useOtt = (Number(nextRateType) === 9)) {
+  async function requestWithRate(nextRateType, cast = false) {
+    const key = cast ? `${baseKey}:cast` : baseKey;
+    let useAppCode = switchedKey === key ? switchedMode : (miguAppCodeUntil.get(key) || 0) > Date.now();
+
     const params = new URLSearchParams({
       sign,
       rateType: String(nextRateType),
@@ -538,16 +588,33 @@ async function requestMiguPlayUrl(pid, requestedRateType, config, options = {}) 
       flvEnable: 'true',
       super4k: 'true'
     });
-    const suffix = `${h265}${hdr}${useOtt ? '&ott=true' : ''}`;
-    const data = await fetchJson(`${MIGU_PLAY_URL}?${params.toString()}${suffix}`, {
+    const suffix = `${h265}${hdr}${cast ? '&ott=true&ottPrior=mp4' : ''}`;
+    const send = () => fetchJson(`${MIGU_PLAY_URL}?${params.toString()}${suffix}`, {
       headers: {
-        ...buildPlayHeaders(pid, userId, token, nextRateType),
+        ...buildPlayHeaders(pid, userId, token, nextRateType, useAppCode),
         ...(config.userAgent ? { 'User-Agent': config.userAgent } : {})
       }
     });
+
+    let data = await send();
+    if (!switchedKey && data?.rid === 'BLACK_APP_OR_TERMINAL') {
+      if (useAppCode) miguAppCodeUntil.delete(key);
+      useAppCode = !useAppCode;
+      switchedKey = key;
+      switchedMode = useAppCode;
+      data = await send();
+    }
+    if (switchedKey === key && useAppCode && data?.body?.urlInfo?.url && (!data.rid || data.rid === 'SUCCESS')) {
+      miguAppCodeUntil.set(key, Date.now() + MIGU_APP_CODE_TTL);
+      if (miguAppCodeUntil.size > 512) {
+        miguAppCodeUntil.delete(miguAppCodeUntil.keys().next().value);
+      }
+    }
+
     attempts.push({
       requestedRateType: Number(nextRateType),
-      useOtt: !!useOtt,
+      useOtt: !!cast,
+      useAppCode,
       returnedRateType: Number(data?.body?.urlInfo?.rateType || 0) || null,
       rid: data?.rid || '',
       message: data?.body?.auth?.resultDesc || data?.msg || ''
@@ -555,24 +622,28 @@ async function requestMiguPlayUrl(pid, requestedRateType, config, options = {}) 
     return data;
   }
 
-  let data = await requestWithRate(rateType);
+  // 先按手机端策略请求（不带 ott=true），避免咪咕把账号当电视盒子降回 H.264 SDR（akiralereal/iptv #117）
+  let data = await requestWithRate(rateType, false);
 
-  // 咪咕 4K 降级与三屏会员支持 (借鉴 akiralereal/iptv issue #117 / v4.8.0 / v4.16.0)：
-  // 若使用大屏策略 (ott=true) 请求 4K (rateType: 9) 遭到拒绝 (如三屏会员无大屏电视权益)，自动降级按手机端策略 (不带 ott) 重试 4K
-  if (Number(rateType) === 9 && (data?.rid === 'TIPS_NEED_MEMBER' || !data?.body?.urlInfo?.url)) {
-    const mobileData = await requestWithRate(9, false);
-    if (mobileData?.body?.urlInfo?.url) {
-      data = mobileData;
+  // 画质选 4K 且手机端回应的 ottMediaFiles 中列出了「投屏专享」4K 档（rateType 8）时，
+  // 按 App 投屏方式（ott=true&ottPrior=mp4）再请求一次；只有完整且未降档才采用。
+  if (Number(rateType) === 9 && data?.rid === 'SUCCESS' && data?.body?.urlInfo?.url) {
+    const cast = castTierFromResponse(data);
+    if (cast) {
+      const castResp = await requestWithRate(cast.rateType, true);
+      if (isCastAccepted(castResp, cast)) {
+        data = castResp;
+      }
     }
   }
 
   // 常规会员画质降级回退 (非 strictRate 模式下降级到 1080P 或 720P)
   if (data?.rid === 'TIPS_NEED_MEMBER' && !strictRate) {
     const suggestedRate = Number(data?.body?.urlInfo?.rateType || 3);
-    rateType = suggestedRate > 4 ? 4 : Math.max(suggestedRate, 3);
+    rateType = suggestedRate >= 4 ? 4 : 3;
     data = await requestWithRate(rateType, false);
   }
-  if (data?.rid === 'TIPS_NEED_MEMBER' && !strictRate) {
+  if (data?.rid === 'TIPS_NEED_MEMBER' && !strictRate && rateType !== 3) {
     rateType = 3;
     data = await requestWithRate(rateType, false);
   }
@@ -581,10 +652,12 @@ async function requestMiguPlayUrl(pid, requestedRateType, config, options = {}) 
   const resolvedPid = String(data?.body?.content?.contId || pid);
   const actualRateType = Number(data?.body?.urlInfo?.rateType || rateType);
   if (!rawUrl) {
-    let errDesc = data?.body?.auth?.resultDesc || data?.msg || data?.rid || '咪咕未返回播放地址';
-    // 借鉴 akiralereal/iptv issue #131：遇到版权保护时给出友好说明
-    if (errDesc.includes('节目播出调整') || errDesc.includes('播出调整')) {
+    let errDesc = data?.body?.auth?.resultDesc || data?.message || data?.msg || data?.rid || '咪咕未返回播放地址';
+    if (data?.rid === 'COPYRIGHT_SHIELD_INVALID' || errDesc.includes('节目播出调整') || errDesc.includes('播出调整')) {
       errDesc += ' (咪咕版权临时屏蔽：通常为特定赛事版权保护，节目结束后自动恢复，可先切至其他源)';
+    } else if (data?.rid === 'TIPS_NEED_LOGIN') {
+      const isVip = data?.body?.content?.tip?.code === 'VIP';
+      errDesc += ` (游客看不了该频道，请在咪咕订阅中填写账号${isVip ? '；此为咪咕 VIP 频道' : ''})`;
     }
     throw new Error(errDesc);
   }
@@ -753,8 +826,10 @@ export async function testMiguAccount({
 
     let policy = '';
     const lastAttempt = result.attempts?.[result.attempts.length - 1];
-    if (actualRateType === 9) {
-      policy = lastAttempt?.useOtt ? '大屏 4K 策略' : '手机端 4K 策略 (投屏专享回退)';
+    if (actualRateType === 8 && lastAttempt?.useOtt) {
+      policy = '投屏专享 4K (ottPrior=mp4)';
+    } else if (actualRateType === 9) {
+      policy = '手机端 4K 臻享策略';
     }
 
     return {
