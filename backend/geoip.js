@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import * as ip2region from 'ip2region-ts';
+import { fetchWithTimeout } from './utils/http.js';
 
 const dbPath = './data/ip2region.xdb';
 const DB_URL = 'https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb';
@@ -17,7 +18,7 @@ export async function initGeoIP() {
   if (!fs.existsSync(dbPath) || fs.statSync(dbPath).size < 100000) {
     console.log('Downloading ip2region.xdb offline IP database from CDN...');
     try {
-      const response = await fetch(DB_URL);
+      const response = await fetchWithTimeout(DB_URL, {}, 30_000);
       if (!response.ok) {
         throw new Error(`Failed to download: ${response.statusText}`);
       }

@@ -7,8 +7,9 @@ import {
   PlusOutlined, SyncOutlined, EditOutlined, DeleteOutlined, 
   CopyOutlined, InfoCircleOutlined, CloudDownloadOutlined 
 } from '@ant-design/icons';
-import api from '../utils/api';
-import { API_BASE_URL } from '../utils/api';
+import api, { API_BASE_URL } from '../utils/api';
+import { copyText } from '../utils/clipboard';
+import { parseMiguShortcutInput } from '../utils/sourceMeta';
 import { formatBeijingTime } from '../utils/time';
 
 const { Title, Text, Paragraph } = Typography;
@@ -146,6 +147,7 @@ export default function Subscriptions() {
       setSubModalOpen(false);
       fetchSubscriptions();
     } catch (err: any) {
+      if (err?.errorFields) return;
       message.error(err.response?.data?.error || '操作失败');
     }
   };
@@ -265,6 +267,7 @@ export default function Subscriptions() {
       setEpgModalOpen(false);
       fetchEpgSources();
     } catch (err: any) {
+      if (err?.errorFields) return;
       message.error(err.response?.data?.error || '操作失败');
     }
   };
@@ -279,12 +282,31 @@ export default function Subscriptions() {
     }
   };
 
-  const syncEpgSingle = () => {
+  const syncEpgSingle = async () => {
     try {
-      message.info('正在拉取与编译合并节目单，请稍后刷新查看状态...');
-      api.post('/api/epg/sync');
-    } catch {
-      message.error('启动 EPG 同步失败');
+      message.loading({ content: '正在启动 EPG 节目单同步...', key: 'sync_epg', duration: 0 });
+      await api.post('/api/epg/sync');
+      message.success({ content: '已启动 EPG 同步任务，正在拉取中...', key: 'sync_epg' });
+      fetchEpgSources();
+      // Poll until EPG sync finishes (max ~60s)
+      let attempts = 0;
+      const timer = window.setInterval(async () => {
+        attempts += 1;
+        try {
+          const st = await api.get('/api/epg/sync/status');
+          if (!st.data?.running || attempts >= 30) {
+            window.clearInterval(timer);
+            fetchEpgSources();
+            if (!st.data?.running) {
+              message.success(st.data?.message || 'EPG 节目单同步完成');
+            }
+          }
+        } catch {
+          window.clearInterval(timer);
+        }
+      }, 2000);
+    } catch (err: any) {
+      message.error({ content: err.response?.data?.error || '启动 EPG 同步失败', key: 'sync_epg' });
     }
   };
 
@@ -306,19 +328,20 @@ export default function Subscriptions() {
   };
 
   // M3U/TXT exports URL generator
-  const copyPublicLink = (path: string) => {
-    const origin = window.location.origin;
-    api.get('/api/settings').then(res => {
+  const copyPublicLink = async (path: string) => {
+    try {
+      const origin = window.location.origin;
+      const res = await api.get('/api/settings/public');
       const token = res.data.exportToken || '';
-      const fullUrl = `${origin}${path}${token ? `?token=${token}` : ''}`;
-      navigator.clipboard.writeText(fullUrl);
-      message.success('链接已复制到剪切板');
-    });
+      const fullUrl = `${origin}${path}${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+      copyText(fullUrl, '链接已复制到剪贴板');
+    } catch {
+      message.error('获取导出链接失败');
+    }
   };
 
   const copyToClipboard = (text: string) => {
-    navigator.clipboard.writeText(text);
-    message.success('已复制到剪切板');
+    copyText(text, '已复制到剪贴板');
   };
 
   // Subscriptions Table Columns
@@ -532,18 +555,7 @@ export default function Subscriptions() {
 
                       <div 
                         onClick={() => copyPublicLink(`/m3u/${record.id}`)}
-                        className="url-clickable-cell"
-                        style={{ 
-                          fontSize: '11px', 
-                          background: 'rgba(255,255,255,0.02)', 
-                          padding: '4px 8px', 
-                          borderRadius: '4px',
-                          border: '1px solid rgba(255,255,255,0.04)',
-                          overflow: 'hidden', 
-                          textOverflow: 'ellipsis', 
-                          whiteSpace: 'nowrap',
-                          marginBottom: 8
-                        }}
+                        className="url-clickable-cell mobile-url-box"
                       >
                         {record.source_type === 'migu' ? record.migu_base_url : record.url}
                       </div>
@@ -599,18 +611,7 @@ export default function Subscriptions() {
                       </div>
 
                       <div 
-                        className="url-clickable-cell"
-                        style={{ 
-                          fontSize: '11px', 
-                          background: 'rgba(255,255,255,0.02)', 
-                          padding: '4px 8px', 
-                          borderRadius: '4px',
-                          border: '1px solid rgba(255,255,255,0.04)',
-                          overflow: 'hidden', 
-                          textOverflow: 'ellipsis', 
-                          whiteSpace: 'nowrap',
-                          marginBottom: 8
-                        }}
+                        className="url-clickable-cell mobile-url-box"
                       >
                         {record.url}
                       </div>
@@ -687,26 +688,39 @@ export default function Subscriptions() {
               >
                 <Input placeholder="例如: https://iptv.example.com 或 http://192.168.1.10:4010" />
               </Form.Item>
-              <Card size="small" style={{ marginBottom: 16, background: '#f8fafc', borderColor: '#e2e8f0' }}>
-                <Space direction="vertical" style={{ width: '100%' }} size={4}>
+              <Card size="small" className="helper-shortcut-card">
+                <Space direction="vertical" style={{ width: '100%' }} size={6}>
                   <Text type="secondary" style={{ fontSize: 12 }}>
-                    💡 快捷导入：支持直接粘贴包含 userId 与 userToken 的完整 Cookie 或抓包请求头
+                    快捷导入：支持粘贴 <code>UserInfo=userId|token</code>、纯 <code>userId|token</code>、完整 Cookie 或抓包请求头
                   </Text>
+                  <Space wrap size={6}>
+                    <Button
+                      size="small"
+                      icon={<CopyOutlined />}
+                      onClick={() => {
+                        const code = "javascript:(()=>{const m=document.cookie.match(/(?:^|;\\s*)UserInfo=([^;]+)/);if(m){const v=decodeURIComponent(m[1]);prompt('请复制以下咪咕 UserInfo（userId|token）',v);}else{alert('未找到 UserInfo Cookie，请确认已在 miguvideo.com 登录');}})()";
+                        copyText(code, '已复制咪咕书签脚本！在浏览器新建书签粘贴到网址栏，打开咪咕并登录后点击即可');
+                      }}
+                    >
+                      复制咪咕提取书签脚本
+                    </Button>
+                    {editingItem?.migu_token_isSet && (
+                      <Tag color="success" style={{ margin: 0 }}>Token 已保存（留空/不改将保留原值）</Tag>
+                    )}
+                  </Space>
                   <Input.Search
-                    placeholder="粘贴 Cookie 或请求头后点击一键解析"
+                    placeholder="粘贴 UserInfo / Cookie / 请求头后点击一键解析"
                     enterButton="一键解析填入"
                     allowClear
                     onSearch={(val) => {
-                      if (!val) return;
-                      const uidMatch = val.match(/(?:(?:user_?id|uid|msisdn)[=:\s]+|["'](?:user_?id|uid)["']\s*:\s*["'])([^;"'\s&]+)/i);
-                      const tokMatch = val.match(/(?:(?:user_?token|token|accesstoken|utoken)[=:\s]+|["'](?:user_?token|token)["']\s*:\s*["'])([^;"'\s&]+)/i);
-                      if (uidMatch || tokMatch) {
+                      const parsed = parseMiguShortcutInput(val);
+                      if (parsed) {
                         const newValues: any = {};
-                        if (uidMatch) newValues.migu_user_id = uidMatch[1];
-                        if (tokMatch) newValues.migu_token = tokMatch[1];
+                        if (parsed.userId) newValues.migu_user_id = parsed.userId;
+                        if (parsed.token) newValues.migu_token = parsed.token;
                         subForm.setFieldsValue(newValues);
-                        message.success(`已成功解析并填入：${uidMatch ? 'UserId ' : ''}${tokMatch ? 'Token' : ''}`);
-                      } else {
+                        message.success(`已成功解析并填入：${parsed.userId ? 'UserId ' : ''}${parsed.token ? 'Token' : ''}`);
+                      } else if (val?.trim()) {
                         message.warning('未在粘贴内容中匹配到有效的 UserId 或 Token 格式');
                       }
                     }}

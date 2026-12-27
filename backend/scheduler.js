@@ -4,12 +4,16 @@ import { syncAllSubscriptions } from './sync.js';
 import { syncEpg } from './epg.js';
 import { runTestOnSources } from './tester.js';
 import { runLlmOptimization } from './optimizer.js';
+import { runCredentialHealthCheck, getCredentialHealthSnapshot } from './credentialHealth.js';
+import { backupDatabase } from './utils/dbBackup.js';
 
 let tasks = {
   sync: null,
   test: null,
   epg: null,
-  optimize: null
+  optimize: null,
+  credentialHealth: null,
+  dbBackup: null
 };
 
 const SCHEDULER_TIMEZONE = process.env.SCHEDULER_TIMEZONE || 'Asia/Shanghai';
@@ -39,13 +43,14 @@ function destroyAllTasks() {
 export function initScheduler() {
   destroyAllTasks();
 
-  const settingsRows = query("SELECT key, value FROM settings WHERE key IN ('syncCron', 'testCron', 'epgCron', 'optimizeCron')");
+  const settingsRows = query("SELECT key, value FROM settings WHERE key IN ('syncCron', 'testCron', 'epgCron', 'optimizeCron', 'credentialHealthCron')");
   const cronSettings = Object.fromEntries(settingsRows.map(r => [r.key, r.value]));
 
   const syncExpression = cronSettings.syncCron || '';
   const testExpression = cronSettings.testCron || '';
   const epgExpression = cronSettings.epgCron || '';
   const optimizeExpression = cronSettings.optimizeCron || '';
+  const credentialHealthExpression = cronSettings.credentialHealthCron || '30 8 * * *';
 
   // 1. Subscription sync cron
   if (syncExpression && cron.validate(syncExpression)) {
@@ -109,6 +114,40 @@ export function initScheduler() {
   } else if (optimizeExpression) {
     console.error(`[Scheduler] Invalid cron expression for optimizeCron: "${optimizeExpression}"`);
   }
+
+  // 5. Credential health check cron (daily at 08:30 by default)
+  if (credentialHealthExpression && cron.validate(credentialHealthExpression)) {
+    tasks.credentialHealth = cron.schedule(credentialHealthExpression, async () => {
+      console.log('[Scheduler] Starting scheduled credential health check...');
+      try {
+        await runCredentialHealthCheck();
+      } catch (err) {
+        console.error('[Scheduler] Scheduled credential health check failed:', err);
+      }
+    }, CRON_OPTIONS);
+    logSchedule('credentialHealth', credentialHealthExpression);
+  } else if (credentialHealthExpression) {
+    console.error(`[Scheduler] Invalid cron expression for credentialHealthCron: "${credentialHealthExpression}"`);
+  }
+
+  // 6. Daily SQLite backup at 04:30 (keeps latest 7 snapshots)
+  tasks.dbBackup = cron.schedule('30 4 * * *', () => {
+    try {
+      backupDatabase();
+    } catch (err) {
+      console.error('[Scheduler] Scheduled DB backup failed:', err.message);
+    }
+  }, CRON_OPTIONS);
+  logSchedule('dbBackup', '30 4 * * *');
+
+  // Soft initial check after boot only if never checked before
+  if (!getCredentialHealthSnapshot().checkedAt) {
+    setTimeout(() => {
+      runCredentialHealthCheck().catch(err => {
+        console.warn('[CredentialHealth] Initial check failed:', err.message);
+      });
+    }, 15000);
+  }
 }
 
 /**
@@ -117,4 +156,8 @@ export function initScheduler() {
 export function updateScheduler() {
   console.log('[Scheduler] Reloading scheduler settings...');
   initScheduler();
+}
+
+export function stopScheduler() {
+  destroyAllTasks();
 }

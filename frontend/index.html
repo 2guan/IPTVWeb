@@ -1,10 +1,23 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>IPTV订阅管理平台</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#09090b" id="meta-theme-color" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>IPTV 控制台</title>
+    <script>
+      (function () {
+        var saved = localStorage.getItem('iptv_theme') || 'system';
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        var isDark = saved === 'dark' || (saved === 'system' && prefersDark);
+        document.documentElement.className = isDark ? 'dark-theme' : 'light-theme';
+        var meta = document.getElementById('meta-theme-color');
+        if (meta) meta.setAttribute('content', isDark ? '#09090b' : '#f4f4f5');
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

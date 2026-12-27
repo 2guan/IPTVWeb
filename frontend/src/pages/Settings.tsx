@@ -9,6 +9,8 @@ import {
   CheckCircleOutlined, SyncOutlined, SafetyCertificateOutlined, ClearOutlined
 } from '@ant-design/icons';
 import api from '../utils/api';
+import { copyText } from '../utils/clipboard';
+import SettingsLogsTab from '../components/settings/SettingsLogsTab';
 
 const { Title, Text } = Typography;
 const { TextArea } = Input;
@@ -223,7 +225,29 @@ export default function Settings() {
   // Credentials test state
   const [yspTesting, setYspTesting] = useState(false);
   const [fengshowsTesting, setFengshowsTesting] = useState(false);
+  const [llmTesting, setLlmTesting] = useState(false);
   const [syncExtractorsLoading, setSyncExtractorsLoading] = useState(false);
+  const [dirtyTabs, setDirtyTabs] = useState<Record<string, boolean>>({});
+
+  const markDirty = (tab: string) => setDirtyTabs(prev => (prev[tab] ? prev : { ...prev, [tab]: true }));
+  const clearDirty = (tab?: string) => {
+    if (!tab) {
+      setDirtyTabs({});
+      return;
+    }
+    setDirtyTabs(prev => ({ ...prev, [tab]: false }));
+  };
+  const hasAnyDirty = Object.values(dirtyTabs).some(Boolean);
+
+  useEffect(() => {
+    if (!hasAnyDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [hasAnyDirty]);
 
   // Modals state
   const [userModalOpen, setUserModalOpen] = useState(false);
@@ -455,21 +479,52 @@ export default function Settings() {
     }
   };
 
-  const saveSettings = async (values: any) => {
+  const saveSettings = async (values: any, tabKey?: string) => {
     setLoading(true);
     try {
-      const payload = { ...values };
-      if (typeof payload.llmEnableThinking === 'boolean') {
-        payload.llmEnableThinking = payload.llmEnableThinking ? '1' : '0';
+      const payload: Record<string, any> = {};
+      for (const [k, v] of Object.entries(values || {})) {
+        if (v === undefined) continue;
+        if (typeof v === 'boolean') {
+          payload[k] = v ? '1' : '0';
+        } else {
+          payload[k] = v;
+        }
       }
-      const updatedSettings = { ...settings, ...payload };
-      await api.post('/api/settings', updatedSettings);
+      await api.post('/api/settings', payload);
+      clearDirty(tabKey);
       message.success('设置保存成功');
-      loadSettings();
-    } catch {
-      message.error('保存设置失败');
+      await loadSettings();
+    } catch (err: any) {
+      message.error(err.response?.data?.error || '保存设置失败');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleTestLlm = async () => {
+    const vals = llmForm.getFieldsValue(['llmApiKey', 'llmBaseUrl', 'llmModelName']);
+    setLlmTesting(true);
+    try {
+      const res = await api.post('/api/settings/test-llm', vals);
+      message.success(`${res.data?.message || '连接成功'}（回复：${res.data?.reply || 'OK'}）`);
+    } catch (err: any) {
+      message.error(err.response?.data?.error || '大模型连接测试失败');
+    } finally {
+      setLlmTesting(false);
+    }
+  };
+
+  const handleRestoreDefaultPrompt = async () => {
+    try {
+      const res = await api.get('/api/settings/default-prompt');
+      if (res.data?.prompt) {
+        llmForm.setFieldsValue({ llmOptimizePrompt: res.data.prompt });
+        markDirty('llm');
+        message.info('已恢复默认提示词，请点击「保存配置」生效');
+      }
+    } catch (err: any) {
+      message.error(err.response?.data?.error || '获取默认提示词失败');
     }
   };
 
@@ -483,6 +538,7 @@ export default function Settings() {
       userForm.resetFields();
       loadUsers();
     } catch (err: any) {
+      if (err?.errorFields) return;
       message.error(err.response?.data?.error || '创建用户失败');
     }
   };
@@ -497,6 +553,7 @@ export default function Settings() {
       pwForm.resetFields();
       setSelectedUserId(null);
     } catch (err: any) {
+      if (err?.errorFields) return;
       message.error(err.response?.data?.error || '密码重置失败');
     }
   };
@@ -574,13 +631,14 @@ export default function Settings() {
           // Configs Tab
           {
             key: 'config',
-            label: '测速与过滤配置',
+            label: dirtyTabs.config ? '测速与过滤配置 •' : '测速与过滤配置',
             children: (
               <Card variant="borderless" className="glass-card">
                 <Form 
                   form={configForm} 
                   layout="vertical" 
-                  onFinish={saveSettings}
+                  onValuesChange={() => markDirty('config')}
+                  onFinish={(vals) => saveSettings(vals, 'config')}
                   style={{ maxWidth: 650 }}
                 >
                   <Form.Item name="concurrency" label="测速最大并发数" rules={[{ required: true, message: '请输入测速最大并发数' }]}>
@@ -636,8 +694,17 @@ export default function Settings() {
                   <Form.Item name="limitPerChannel" label="每个频道导出的最大直播源数 (最优保留)" rules={[{ required: true, message: '请输入最大保留数' }]}>
                     <InputNumber min={1} max={100} style={{ width: '100%' }} />
                   </Form.Item>
-                  <Form.Item name="exportToken" label="公开导出安全 Token (防盗链)" tooltip="配置后，客户端获取 M3U/TXT 必须在 URL 后拼上 ?token=此值">
-                    <Input placeholder="例如: my_secret_token" />
+                  <Form.Item
+                    name="exportToken"
+                    label={
+                      <Space size={6}>
+                        <span>公开导出安全 Token (防盗链)</span>
+                        {settings.exportToken_isSet && <Tag color="success" style={{ margin: 0 }}>已保存</Tag>}
+                      </Space>
+                    }
+                    tooltip="配置后，客户端获取 M3U/TXT 必须在 URL 后拼上 ?token=此值"
+                  >
+                    <Input.Password placeholder="例如: my_secret_token（保持掩码不修改）" allowClear />
                   </Form.Item>
                   <Form.Item name="logoRepositoryUrl" label="台标库基础路径 (Logo Repository URL)">
                     <Input placeholder="https://raw.githubusercontent.com/Guovin/iptv-api/master/static/images/logo.svg" />
@@ -706,10 +773,15 @@ export default function Settings() {
                   </Form.Item>
                   <Form.Item
                     name="sichuanToken"
-                    label="四川广电官网 access_token (选填)"
+                    label={
+                      <Space size={6}>
+                        <span>四川广电官网 access_token (选填)</span>
+                        {settings.sichuanToken_isSet && <Tag color="success" style={{ margin: 0 }}>已保存</Tag>}
+                      </Space>
+                    }
                     tooltip="用于四川广电官网 9 个高清电视频道动态官方换签。可直接粘贴 Bearer Token，支持从官网个人中心获取。不填则仅采集免密公开活动直播。"
                   >
-                    <Input.Password placeholder="粘贴四川官网 access_token" />
+                    <Input.Password placeholder="粘贴四川官网 access_token（保持掩码不修改）" allowClear />
                   </Form.Item>
                   <Divider>HLS 推流</Divider>
                   <Form.Item name="streamTranscodeMode" label="推流转码模式" tooltip="copy 低 CPU；auto 会先尝试 copy，失败后自动转码；transcode 固定输出 H.264/AAC。">
@@ -741,13 +813,14 @@ export default function Settings() {
           // Rules Tab
           {
             key: 'rules',
-            label: '黑白名单与别名规则',
+            label: dirtyTabs.rules ? '黑白名单与别名规则 •' : '黑白名单与别名规则',
             children: (
               <Card variant="borderless" className="glass-card">
                 <Form 
                   form={rulesForm} 
                   layout="vertical" 
-                  onFinish={saveSettings}
+                  onValuesChange={() => markDirty('rules')}
+                  onFinish={(vals) => saveSettings(vals, 'rules')}
                 >
                   <Form.Item name="blacklist" label="直播流黑名单关键字 (每行一个)">
                     <TextArea rows={6} placeholder="输入包含的域名、关键字等，符合的流地址将被测试过滤丢弃。例如:&#10;/audio/&#10;bxtv.3a.ink" />
@@ -774,7 +847,7 @@ export default function Settings() {
           // Cron Scheduler Tab
           {
             key: 'cron',
-            label: '定时更新配置',
+            label: dirtyTabs.cron ? '定时更新配置 •' : '定时更新配置',
             children: (
               <Card variant="borderless" className="glass-card">
                 <Space orientation="vertical" size="large" style={{ width: '100%', maxWidth: 650 }}>
@@ -893,7 +966,7 @@ export default function Settings() {
                     type="primary"
                     size="large"
                     loading={loading}
-                    onClick={() => saveSettings(cronForm.getFieldsValue())}
+                    onClick={() => saveSettings(cronForm.getFieldsValue(), 'cron')}
                   >
                     保存定时任务
                   </Button>
@@ -913,16 +986,26 @@ export default function Settings() {
           // LLM Config Tab
           {
             key: 'llm',
-            label: '大模型优化配置',
+            label: dirtyTabs.llm ? '大模型优化配置 •' : '大模型优化配置',
             children: (
               <Card variant="borderless" className="glass-card">
                 <Form 
                   form={llmForm} 
                   layout="vertical" 
-                  onFinish={saveSettings}
+                  onValuesChange={() => markDirty('llm')}
+                  onFinish={(vals) => saveSettings(vals, 'llm')}
                   style={{ maxWidth: 650 }}
                 >
-                  <Form.Item name="llmApiKey" label="API Key (密钥)" rules={[{ required: true, message: '请输入 API Key' }]}>
+                  <Form.Item
+                    name="llmApiKey"
+                    label={
+                      <Space size={6}>
+                        <span>API Key (密钥)</span>
+                        {settings.llmApiKey_isSet && <Tag color="success" style={{ margin: 0 }}>已保存（留空或保持掩码不覆盖）</Tag>}
+                      </Space>
+                    }
+                    rules={[{ required: !settings.llmApiKey_isSet, message: '请输入 API Key' }]}
+                  >
                     <Input.Password placeholder="例如: your-api-key" />
                   </Form.Item>
                   <Form.Item name="llmBaseUrl" label="Base URL (接口地址)" rules={[{ required: true, message: '请输入 Base URL' }]}>
@@ -950,14 +1033,26 @@ export default function Settings() {
                   </Form.Item>
                   <Form.Item
                     name="llmOptimizePrompt"
-                    label="直播源优化提示词"
+                    label={
+                      <Space size={8}>
+                        <span>直播源优化提示词</span>
+                        <Popconfirm title="确认恢复系统默认优化提示词？" onConfirm={handleRestoreDefaultPrompt}>
+                          <Button size="small" type="link" style={{ padding: 0, height: 'auto' }}>恢复默认</Button>
+                        </Popconfirm>
+                      </Space>
+                    }
                     rules={[{ required: true, message: '请输入直播源优化提示词' }]}
                     tooltip="优化直播源时作为 system prompt 发送给大模型。请保留 JSON 返回格式要求，否则可能导致优化结果解析失败。"
                   >
                     <TextArea rows={16} placeholder="请输入频道名称、分组归一化、过滤规则和 JSON 返回格式要求" />
                   </Form.Item>
                   <Form.Item>
-                    <Button type="primary" htmlType="submit" loading={loading} size="large">保存配置</Button>
+                    <Space wrap>
+                      <Button type="primary" htmlType="submit" loading={loading} size="large">保存配置</Button>
+                      <Button icon={<CheckCircleOutlined />} loading={llmTesting} onClick={handleTestLlm} size="large">
+                        测试大模型连通性
+                      </Button>
+                    </Space>
                   </Form.Item>
                 </Form>
               </Card>
@@ -966,7 +1061,7 @@ export default function Settings() {
           // Official Direct Extractors Credentials Tab
           {
             key: 'credentials',
-            label: '官方直采凭据',
+            label: dirtyTabs.credentials ? '官方直采凭据 •' : '官方直采凭据',
             children: (
               <Space direction="vertical" size="large" style={{ width: '100%', maxWidth: 860 }}>
                 {/* Global Status Banner */}
@@ -1001,7 +1096,8 @@ export default function Settings() {
                 <Form
                   form={credForm}
                   layout="vertical"
-                  onFinish={saveSettings}
+                  onValuesChange={() => markDirty('credentials')}
+                  onFinish={(vals) => saveSettings(vals, 'credentials')}
                 >
                   {/* Yangshipin Card */}
                   <Card
@@ -1010,7 +1106,7 @@ export default function Settings() {
                     title={
                       <Space>
                         <Text strong style={{ fontSize: 16 }}>央视频（Yangshipin）登录凭据</Text>
-                        {settings.yspCookie ? (
+                        {settings.yspCookie_isSet || settings.yspCookie ? (
                           <Tag color="success">已配置登录态 (含自动续期与版权防护)</Tag>
                         ) : (
                           <Tag color="processing">公开访客模式 (63个频道免登录)</Tag>
@@ -1076,7 +1172,7 @@ export default function Settings() {
                     title={
                       <Space>
                         <Text strong style={{ fontSize: 16 }}>凤凰秀（Fengshows）授权凭据</Text>
-                        {settings.fengshowsToken ? (
+                        {settings.fengshowsToken_isSet || settings.fengshowsToken ? (
                           <Tag color="success">已配置 Token (解锁 720p 高清)</Tag>
                         ) : (
                           <Tag color="processing">公开游客模式 (默认 480p 标清)</Tag>
@@ -1111,13 +1207,25 @@ export default function Settings() {
                       showIcon
                       message="如何获取凤凰秀 Token？（无需付费 VIP，普通注册账号即可）"
                       description={
-                        <ol style={{ margin: 0, paddingLeft: 18, lineHeight: '1.8', fontSize: 13 }}>
-                          <li>在电脑浏览器中访问 <a href="https://www.fengshows.com/" target="_blank" rel="noreferrer">凤凰秀官网 (fengshows.com)</a> 或使用手机 App 登录（<b>普通免费账号即可解锁 720p</b>）。</li>
-                          <li>按键盘 <code>F12</code> 打开开发者工具，切换至 <b>Network（网络）</b> 标签页。</li>
-                          <li>刷新页面或点击任意直播台，在请求列表中找到域名为 <code>api.fengshows.cn</code> 的请求。</li>
-                          <li>在右侧 <b>Request Headers（请求标头）</b> 中找到 <b><code>fengshows-token</code></b> 或 <code>authorization</code>。</li>
-                          <li>复制该 Token 值粘贴到下方输入框，点击右上方「校验 Token」并保存。</li>
-                        </ol>
+                        <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                          <ol style={{ margin: 0, paddingLeft: 18, lineHeight: '1.8', fontSize: 13 }}>
+                            <li>在电脑浏览器中访问 <a href="https://www.fengshows.com/" target="_blank" rel="noreferrer">凤凰秀官网 (fengshows.com)</a> 或使用手机 App 登录（<b>普通免费账号即可解锁 720p</b>）。</li>
+                            <li><b>方式一（推荐书签提取）：</b>复制下方书签脚本到浏览器书签栏，登录凤凰秀后点击书签即可读取 Token（若未读到请改用方式二）。</li>
+                            <li><b>方式二（开发者工具）：</b>按 <code>F12</code> → <b>Network</b>，筛选 <code>api.fengshows.cn</code>，在 <b>Request Headers</b> 中复制 <code>token</code> 或 <code>fengshows-token</code>。</li>
+                            <li>粘贴到下方输入框，点击右上方「校验 Token」并保存。</li>
+                          </ol>
+                          <div>
+                            <Button
+                              size="small"
+                              onClick={() => {
+                                const code = "javascript:(()=>{try{const raw=localStorage.getItem('App')||localStorage.getItem('user')||'';let tok='';if(raw){const o=JSON.parse(raw);tok=o?.user?.token||o?.token||'';}if(!tok){const m=document.cookie.match(/(?:^|;\\s*)(?:fengshows-token|token)=([^;]+)/i);if(m)tok=decodeURIComponent(m[1]);}if(tok){prompt('请复制以下凤凰秀 Token',tok);}else{alert('未自动读取到 Token，请在 F12 Network -> api.fengshows.cn 请求头中复制 token');}}catch(e){alert('读取失败: '+e.message);}})()";
+                                copyText(code, '已复制凤凰秀提取书签脚本！');
+                              }}
+                            >
+                              复制凤凰秀提取书签脚本
+                            </Button>
+                          </div>
+                        </Space>
                       }
                     />
 
@@ -1241,6 +1349,13 @@ export default function Settings() {
                 </Card>
               </Space>
             )
+          },
+          // Logs & DB Auto-Backup Tab (Admin only)
+          {
+            key: 'logs',
+            label: '运行日志与快照',
+            disabled: !isAdmin,
+            children: <SettingsLogsTab />
           }
         ]}
       />

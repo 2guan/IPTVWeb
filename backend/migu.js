@@ -746,6 +746,16 @@ export function extractMiguCredentials(text = '') {
   if (!text || typeof text !== 'string') return { userId: '', token: '' };
   const str = text.trim();
 
+  // Support direct "UserInfo=<userId>|<token>" or raw "<userId>|<token>"
+  const userInfoCookieMatch = str.match(/(?:^|;\s*)UserInfo=([^;\r\n]+)/i);
+  const rawPair = userInfoCookieMatch ? decodeURIComponent(userInfoCookieMatch[1]).trim() : str;
+  if (rawPair.includes('|') && !rawPair.includes(';')) {
+    const [rawUid, rawTok] = rawPair.split('|').map(s => s.trim());
+    if (rawUid && rawTok) {
+      return { userId: rawUid, token: rawTok };
+    }
+  }
+
   let userId = '';
   const uidMatch = str.match(/(?:(?:user_?id|uid|msisdn)[=:\s]+|["'](?:user_?id|uid)["']\s*:\s*["'])([^;"'\s&]+)/i);
   if (uidMatch) {

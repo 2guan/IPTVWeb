@@ -1,7 +1,9 @@
 import { useState, useEffect, useMemo } from 'react';
-import { Card, Form, Radio, Checkbox, Slider, Button, Typography, Space, Row, Col, message } from 'antd';
-import { CopyOutlined, CloudDownloadOutlined, LinkOutlined } from '@ant-design/icons';
+import { Card, Form, Radio, Checkbox, Slider, Button, Typography, Space, Row, Col, message, Modal, Spin, Tag, Alert } from 'antd';
+import { CopyOutlined, CloudDownloadOutlined, LinkOutlined, EyeOutlined } from '@ant-design/icons';
 import api from '../utils/api';
+import { copyText } from '../utils/clipboard';
+import { buildPublishUrl } from '../utils/sourceMeta';
 
 const { Title, Text, Paragraph } = Typography;
 
@@ -107,113 +109,113 @@ export default function Publish() {
   const [optimizedCategories, setOptimizedCategories] = useState<string[]>([]);
   const [isps, setIsps] = useState<string[]>([]);
   const [token, setToken] = useState('');
-  const [generatedUrl, setGeneratedUrl] = useState('');
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewContent, setPreviewContent] = useState('');
+  const [previewStats, setPreviewStats] = useState<{ lines: number; channels: number; sizeKB: string } | null>(null);
   const [form] = Form.useForm();
 
-  // Watch current mode in Form
+  // Watch form fields reactively for deterministic URL generation
   const currentMode = Form.useWatch('mode', form) || 'original';
+  const currentDelivery = Form.useWatch('delivery', form) || 'normal';
+  const currentFormat = Form.useWatch('format', form) || 'm3u';
+  const currentIpv = Form.useWatch('ipv', form) || 'all';
+  const currentOnlyActive = Form.useWatch('only_active', form) ?? true;
+  const currentLimit = Form.useWatch('limit_per_channel', form) ?? 5;
+  const currentCategories = Form.useWatch('selectedCategories', form) || [];
+  const currentIsps = Form.useWatch('selectedIsps', form) || [];
+  const isHlsDelivery = currentDelivery === 'hls';
+
   const displayCategories = useMemo(() => {
     const categories = currentMode === 'optimized' ? optimizedCategories : originalCategories;
     return [...categories].sort(compareExportCategories);
   }, [currentMode, optimizedCategories, originalCategories]);
 
-  // Load categories and ISPs for selection options
+  // Load categories, ISPs, and non-admin-safe export metadata
   useEffect(() => {
-    // We fetch api settings and sources to build options
     Promise.all([
       api.get('/api/sources?pageSize=1'),
       api.get('/api/optimizer?pageSize=1'),
-      api.get('/api/settings')
+      api.get('/api/settings/public')
     ]).then(([srcRes, optRes, setRes]) => {
       setOriginalCategories(srcRes.data.filters.categories || []);
       setOptimizedCategories(optRes.data.filters.categories || []);
       setIsps(srcRes.data.filters.isps || []);
       setToken(setRes.data.exportToken || '');
-      
-      // Setup initial form
+
       form.setFieldsValue({
         mode: setRes.data.llmDefaultMode || 'original',
         delivery: 'normal',
-        format: 'm3u',
+        format: setRes.data.defaultExportFormat === 'txt' ? 'txt' : 'm3u',
         ipv: 'all',
         only_active: true,
         limit_per_channel: 5,
         selectedCategories: [],
         selectedIsps: []
       });
-      generateLink();
     }).catch(() => {
       message.error('加载选项数据失败');
     });
-  // Initial option loading also initializes the form once.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const generateLink = () => {
-    const values = form.getFieldsValue();
-    const origin = window.location.origin;
-    
-    // Build path
-    let path = '';
-    if (values.delivery === 'hls') {
-      if (values.ipv === 'all') {
-        path = values.format === 'm3u' ? '/hls/m3u' : '/hls/txt';
-      } else {
-        path = `/hls/${values.ipv}/${values.format}`;
-      }
-    } else if (values.ipv === 'all') {
-      path = values.format === 'm3u' ? '/m3u' : '/txt';
-    } else {
-      path = `/${values.ipv}/${values.format}`;
-    }
-
-    // Build query params
-    const params = [];
-    
-    if (token) {
-      params.push(`token=${token}`);
-    }
-
-    if (values.delivery !== 'hls' && values.mode === 'optimized') {
-      params.push('mode=optimized');
-    }
-    
-    if (values.delivery !== 'hls' && values.only_active) {
-      params.push('only_active=1');
-    } else if (values.delivery !== 'hls') {
-      params.push('only_active=0');
-    }
-
-    if (values.delivery !== 'hls' && values.limit_per_channel > 0) {
-      params.push(`limit_per_channel=${values.limit_per_channel}`);
-    }
-
-    if (values.delivery !== 'hls' && values.selectedCategories && values.selectedCategories.length > 0) {
-      params.push(`categories=${values.selectedCategories.join(',')}`);
-    }
-
-    if (values.delivery !== 'hls' && values.selectedIsps && values.selectedIsps.length > 0) {
-      params.push(`isp=${values.selectedIsps.join(',')}`);
-    }
-
-    const queryStr = params.length > 0 ? `?${params.join('&')}` : '';
-    setGeneratedUrl(`${origin}${path}${queryStr}`);
-  };
+  const generatedUrl = useMemo(() => buildPublishUrl({
+    origin: window.location.origin,
+    delivery: currentDelivery,
+    format: currentFormat,
+    ipv: currentIpv,
+    mode: currentMode,
+    token,
+    onlyActive: currentOnlyActive,
+    limitPerChannel: currentLimit,
+    categories: Array.isArray(currentCategories) ? currentCategories : [],
+    isps: Array.isArray(currentIsps) ? currentIsps : []
+  }), [currentDelivery, currentFormat, currentIpv, currentMode, currentOnlyActive, currentLimit, currentCategories, currentIsps, token]);
 
   const copyUrl = () => {
-    navigator.clipboard.writeText(generatedUrl);
-    message.success('订阅链接已复制到剪贴板！');
+    copyText(generatedUrl, '订阅链接已复制到剪贴板！');
   };
 
   const downloadPlaylist = () => {
     window.open(generatedUrl, '_blank');
   };
 
+  const handlePreviewPlaylist = async () => {
+    if (!generatedUrl) return;
+    setPreviewOpen(true);
+    setPreviewLoading(true);
+    setPreviewContent('');
+    setPreviewStats(null);
+    try {
+      const res = await fetch(generatedUrl);
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} ${res.statusText}`);
+      }
+      const text = await res.text();
+      const allLines = text.split(/\r?\n/);
+      const isM3u = text.trimStart().startsWith('#EXTM3U');
+      const channels = isM3u
+        ? allLines.filter(l => l.startsWith('#EXTINF')).length
+        : allLines.filter(l => l.trim() && !l.includes('#genre#') && l.includes(',')).length;
+      const sample = allLines.slice(0, 40).join('\n') + (allLines.length > 40 ? `\n\n... （共 ${allLines.length} 行，仅展示前 40 行）` : '');
+      setPreviewContent(sample);
+      setPreviewStats({
+        lines: allLines.length,
+        channels,
+        sizeKB: (new Blob([text]).size / 1024).toFixed(1)
+      });
+    } catch (err: any) {
+      message.error(`预览订阅失败：${err.message}`);
+      setPreviewContent(`预览失败：${err.message}`);
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
   const handleValuesChange = (changedValues: any) => {
     if (changedValues.mode !== undefined) {
       form.setFieldValue('selectedCategories', []);
     }
-    generateLink();
   };
 
   return (
@@ -232,17 +234,26 @@ export default function Publish() {
               layout="vertical" 
               onValuesChange={handleValuesChange}
             >
-              <Form.Item name="mode" label="数据模式 (Data Mode)">
-                <Radio.Group buttonStyle="solid" className="responsive-option-group">
-                  <Radio.Button value="original">原始直播源 (原始数据)</Radio.Button>
-                  <Radio.Button value="optimized">优化直播源 (大模型归一化)</Radio.Button>
-                </Radio.Group>
-              </Form.Item>
-
               <Form.Item name="delivery" label="订阅类型">
                 <Radio.Group buttonStyle="solid" className="responsive-option-group">
                   <Radio.Button value="normal">普通直连订阅</Radio.Button>
                   <Radio.Button value="hls">HLS 推流订阅</Radio.Button>
+                </Radio.Group>
+              </Form.Item>
+
+              {isHlsDelivery && (
+                <Alert
+                  type="info"
+                  showIcon
+                  style={{ marginBottom: 14 }}
+                  message="HLS 推流订阅仅输出已勾选“加入 HLS 推流订阅”的频道，不支持按数据模式、分组、运营商或数量上限筛选。"
+                />
+              )}
+
+              <Form.Item name="mode" label="数据模式 (Data Mode)">
+                <Radio.Group buttonStyle="solid" disabled={isHlsDelivery} className="responsive-option-group">
+                  <Radio.Button value="original">原始直播源 (原始数据)</Radio.Button>
+                  <Radio.Button value="optimized">优化直播源 (大模型归一化)</Radio.Button>
                 </Radio.Group>
               </Form.Item>
 
@@ -262,20 +273,21 @@ export default function Publish() {
               </Form.Item>
 
               <Form.Item name="only_active" label="仅输出有效源" valuePropName="checked">
-                <Checkbox>仅包含测速通过且可播放的流地址 (过滤死链和高延迟源)</Checkbox>
+                <Checkbox disabled={isHlsDelivery}>仅包含测速通过且可播放的流地址 (过滤死链和高延迟源)</Checkbox>
               </Form.Item>
 
               <Form.Item name="limit_per_channel" label="每个频道最大源数量 (Limit)">
                 <Slider 
                   min={1} 
                   max={50} 
+                  disabled={isHlsDelivery}
                   marks={{ 1: '1', 5: '5', 10: '10', 20: '20', 50: '50' }}
                   tooltip={{ formatter: (v) => `${v} 个` }}
                 />
               </Form.Item>
 
               <Form.Item name="selectedCategories" label="选择包含的频道分组 (默认导出全部)">
-                <Checkbox.Group style={{ width: '100%' }}>
+                <Checkbox.Group style={{ width: '100%' }} disabled={isHlsDelivery}>
                   <Row gutter={[8, 8]}>
                     {displayCategories.map(c => (
                       <Col xs={24} sm={12} md={8} key={c}>
@@ -287,7 +299,7 @@ export default function Publish() {
               </Form.Item>
 
               <Form.Item name="selectedIsps" label="选择包含的运营商 (默认导出全部)">
-                <Checkbox.Group style={{ width: '100%' }}>
+                <Checkbox.Group style={{ width: '100%' }} disabled={isHlsDelivery}>
                   <Row gutter={[8, 8]}>
                     {isps.map(i => (
                       <Col xs={24} sm={12} md={8} key={i}>
@@ -305,8 +317,8 @@ export default function Publish() {
         <Col xs={24} lg={10} className="publish-output-col">
           <Card title="生成的订阅地址" variant="borderless" className="glass-card glow-border" style={{ height: '100%' }}>
             <Space orientation="vertical" size="large" style={{ width: '100%' }}>
-              <div style={{ background: 'rgba(255,255,255,0.05)', padding: 16, borderRadius: 8, wordBreak: 'break-all' }}>
-                <Text copyable style={{ fontSize: '13px', fontFamily: 'monospace' }}>{generatedUrl}</Text>
+              <div className="publish-url-box">
+                <Text copyable style={{ fontSize: '13px', fontFamily: 'var(--font-mono)' }}>{generatedUrl}</Text>
               </div>
               
               <div className="responsive-button-row">
@@ -327,11 +339,19 @@ export default function Publish() {
                 >
                   下载订阅文件
                 </Button>
+                <Button
+                  icon={<EyeOutlined />}
+                  onClick={handlePreviewPlaylist}
+                  block
+                  size="large"
+                >
+                  在线预览前 40 行
+                </Button>
               </div>
 
               <div style={{ marginTop: 12 }}>
                 <Title level={5}><LinkOutlined style={{ marginRight: 8 }} />使用说明</Title>
-                <Paragraph style={{ fontSize: '13px', color: '#999' }}>
+                <Paragraph className="publish-help-text">
                   1. 将生成的订阅链接直接粘贴到您的 IPTV 播放器设置中即可实现流媒体订阅更新。<br/><br/>
                   2. 如果您在系统设置中设置了“公开导出 Token”，订阅链接中会自动追加 <Text code>token=xxx</Text>，此参数不可删除，否则会导致 403 拒绝访问。<br/><br/>
                   3. 订阅文件在播放器拉取时是动态渲染生成的，不需要您每次手动导出文件。
@@ -341,6 +361,38 @@ export default function Publish() {
           </Card>
         </Col>
       </Row>
+
+      <Modal
+        title={
+          <Space>
+            <span>订阅实时预览</span>
+            {previewStats && (
+              <>
+                <Tag color="blue">{previewStats.channels} 个条目</Tag>
+                <Tag color="default">{previewStats.lines} 行</Tag>
+                <Tag color="green">{previewStats.sizeKB} KB</Tag>
+              </>
+            )}
+          </Space>
+        }
+        open={previewOpen}
+        onCancel={() => setPreviewOpen(false)}
+        footer={[
+          <Button key="copy" icon={<CopyOutlined />} onClick={copyUrl}>复制订阅链接</Button>,
+          <Button key="close" type="primary" onClick={() => setPreviewOpen(false)}>关闭</Button>
+        ]}
+        width={760}
+      >
+        {previewLoading ? (
+          <div style={{ textAlign: 'center', padding: '32px 0' }}>
+            <Spin description="正在拉取订阅内容..." />
+          </div>
+        ) : (
+          <pre className="preview-code-block">
+            {previewContent || '（订阅内容为空）'}
+          </pre>
+        )}
+      </Modal>
     </Space>
   );
 }

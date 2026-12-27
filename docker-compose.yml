@@ -1,5 +1,7 @@
 services:
   iptv-admin:
+    image: ${IMAGE_NAME:-iptv-admin:latest}
+    platform: ${DOCKER_PLATFORM:-linux/amd64}
     build:
       context: .
       dockerfile: Dockerfile
@@ -15,7 +17,7 @@ services:
       - ./data:/app/data
     environment:
       - PORT=${PORT:-4010}
-      - JWT_SECRET=${JWT_SECRET:-iptv-admin-secret-2026}
+      - JWT_SECRET=${JWT_SECRET:-}
       - DATABASE_PATH=${DATABASE_PATH:-/app/data/iptv.sqlite}
       - TZ=${TZ:-Asia/Shanghai}
       - SCHEDULER_TIMEZONE=${SCHEDULER_TIMEZONE:-Asia/Shanghai}
@@ -23,6 +25,7 @@ services:
       - LLM_API_KEY=${LLM_API_KEY:-}
       - LLM_BASE_URL=${LLM_BASE_URL:-}
       - LLM_MODEL_NAME=${LLM_MODEL_NAME:-}
+      - LLM_ENABLE_THINKING=${LLM_ENABLE_THINKING:-0}
       - LLM_DEFAULT_MODE=${LLM_DEFAULT_MODE:-original}
       - LLM_CHUNK_SIZE=${LLM_CHUNK_SIZE:-80}
     restart: always

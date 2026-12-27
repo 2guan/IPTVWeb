@@ -1,0 +1,35 @@
+# Git & metadata
+.git
+.gitignore
+.agents
+.DS_Store
+Thumbs.db
+.idea
+.vscode
+README.md
+
+# Local env & secrets
+.env
+.env.*
+!.env.example
+
+# Dependencies & build outputs
+node_modules
+backend/node_modules
+frontend/node_modules
+frontend/dist
+backend/public
+
+# Runtime data (mounted via volume at /app/data)
+data
+backend/data/*.sqlite
+backend/data/*.sqlite-*
+backend/data/ip2region.xdb
+backend/data/streams
+backend/data/.DS_Store
+
+# Upstream reference repo & exported archives
+iptv-api
+*.tar
+*.tar.gz
+*.log

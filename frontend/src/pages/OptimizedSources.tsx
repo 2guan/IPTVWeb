@@ -1,55 +1,48 @@
 import { useState, useEffect, useRef } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { 
   Table, Card, Button, Input, Select, Space, Row, Col, 
   Tag, Typography, Popconfirm, message, Progress, Tooltip, Badge, Switch, Pagination,
-  Modal, Form
+  Modal, Form, Tabs, Alert, Segmented, Checkbox
 } from 'antd';
 import { 
   SearchOutlined, DeleteOutlined, PlayCircleOutlined, 
-  LoadingOutlined, EyeOutlined, EditOutlined
+  LoadingOutlined, EyeOutlined, EditOutlined, ThunderboltOutlined, SettingOutlined
 } from '@ant-design/icons';
 import api from '../utils/api';
+import { copyText } from '../utils/clipboard';
+import { getSourceLabel } from '../utils/sourceMeta';
 import { formatBeijingTime, isFutureBeijingTime } from '../utils/time';
 import VideoPreviewModal from '../components/VideoPreviewModal';
+import OptimizeRulesPanel from '../components/OptimizeRulesPanel';
+import ChannelGroupsView from '../components/ChannelGroupsView';
 
 const { Title, Text } = Typography;
 
-function getSourceLabel(record: any) {
-  if (record.subscription_name) {
-    return {
-      text: record.subscription_name,
-      color: record.origin === 'migu' ? 'magenta' : 'purple'
-    };
-  }
-  if (record.origin === 'migu') {
-    return { text: '咪咕', color: 'magenta' };
-  }
-  if (record.origin === 'extractor') {
-    return { text: '官方直采', color: 'cyan' };
-  }
-  return { text: '手动导入', color: 'orange' };
-}
-
 export default function OptimizedSources() {
+  const [searchParams, setSearchParams] = useSearchParams();
   // Data and Loading
   const [data, setData] = useState<any[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [filters, setFilters] = useState<any>({ categories: [], isps: [], regions: [], subscriptions: [] });
 
-  // Pagination & Filters State
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(10);
-  const [searchName, setSearchName] = useState('');
-  const [filterCategory, setFilterCategory] = useState<string | undefined>(undefined);
-  const [filterIpv, setFilterIpv] = useState<string | undefined>(undefined);
-  const [filterIsp, setFilterIsp] = useState<string | undefined>(undefined);
-  const [filterSubscription, setFilterSubscription] = useState<string | undefined>(undefined);
-  const [filterStatus, setFilterStatus] = useState<string | undefined>(undefined);
-  const [filterFrozen, setFilterFrozen] = useState<string | undefined>(undefined);
+  // Pagination, Sorting & Filters State (synced with URL query)
+  const [page, setPage] = useState(() => Math.max(parseInt(searchParams.get('page') || '1', 10) || 1, 1));
+  const [pageSize, setPageSize] = useState(() => Math.min(Math.max(parseInt(searchParams.get('pageSize') || '10', 10) || 10, 1), 200));
+  const [searchName, setSearchName] = useState(() => searchParams.get('name') || '');
+  const [filterCategory, setFilterCategory] = useState<string | undefined>(() => searchParams.get('category') || undefined);
+  const [filterIpv, setFilterIpv] = useState<string | undefined>(() => searchParams.get('ipvType') || undefined);
+  const [filterIsp, setFilterIsp] = useState<string | undefined>(() => searchParams.get('isp') || undefined);
+  const [filterSubscription, setFilterSubscription] = useState<string | undefined>(() => searchParams.get('subscriptionId') || undefined);
+  const [filterStatus, setFilterStatus] = useState<string | undefined>(() => searchParams.get('status') || undefined);
+  const [filterFrozen, setFilterFrozen] = useState<string | undefined>(() => searchParams.get('frozen') || undefined);
+  const [sortBy, setSortBy] = useState<string>(() => searchParams.get('sortBy') || 'id');
+  const [sortOrder, setSortOrder] = useState<'ASC' | 'DESC'>(() => (searchParams.get('sortOrder') === 'DESC' ? 'DESC' : 'ASC'));
   const [filtersExpanded, setFiltersExpanded] = useState(false);
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
   const [testingOptimizedIds, setTestingOptimizedIds] = useState<number[]>([]);
+  const [rulesDirty, setRulesDirty] = useState(false);
 
   const onSelectChange = (newSelectedRowKeys: React.Key[]) => {
     setSelectedRowKeys(newSelectedRowKeys);
@@ -59,29 +52,65 @@ export default function OptimizedSources() {
   const [optStatus, setOptStatus] = useState<any>({ running: false, total: 0, completed: 0, message: '' });
   const statusTimerRef = useRef<any>(null);
   const singleTestTimersRef = useRef<Record<number, ReturnType<typeof setInterval>>>({});
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const lastPollRefreshRef = useRef<{ completed: number; time: number }>({ completed: -1, time: 0 });
 
   // Preview
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewRecord, setPreviewRecord] = useState<any>(null);
+  const [activeTab, setActiveTab] = useState<string>(() => (searchParams.get('tab') === 'rules' ? 'rules' : 'list'));
+  const [viewMode, setViewMode] = useState<'flat' | 'grouped'>(() => (searchParams.get('view') === 'grouped' ? 'grouped' : 'flat'));
+  const [groupRefreshTick, setGroupRefreshTick] = useState(0);
 
   // Edit
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<any>(null);
   const [editForm] = Form.useForm();
 
-  // Load Data
-  const fetchData = async (options: { showLoading?: boolean; page?: number; pageSize?: number; filters?: any } = {}) => {
+  // Sync filters/sort/view/tab to URL query
+  useEffect(() => {
+    const next = new URLSearchParams();
+    if (page > 1) next.set('page', String(page));
+    if (pageSize !== 10) next.set('pageSize', String(pageSize));
+    if (searchName) next.set('name', searchName);
+    if (filterCategory) next.set('category', filterCategory);
+    if (filterIpv) next.set('ipvType', filterIpv);
+    if (filterIsp) next.set('isp', filterIsp);
+    if (filterSubscription) next.set('subscriptionId', filterSubscription);
+    if (filterStatus) next.set('status', filterStatus);
+    if (filterFrozen) next.set('frozen', filterFrozen);
+    if (sortBy !== 'id') next.set('sortBy', sortBy);
+    if (sortOrder !== 'ASC') next.set('sortOrder', sortOrder);
+    if (viewMode === 'grouped') next.set('view', 'grouped');
+    if (activeTab === 'rules') next.set('tab', 'rules');
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, pageSize, searchName, filterCategory, filterIpv, filterIsp, filterSubscription, filterStatus, filterFrozen, sortBy, sortOrder, viewMode, activeTab]);
+
+  // Load Data (with AbortController race protection)
+  const fetchData = async (options: { showLoading?: boolean; page?: number; pageSize?: number; filters?: any; sortBy?: string; sortOrder?: 'ASC' | 'DESC' } = {}) => {
     const { showLoading = true, filters: filterOverrides = {} } = options;
     const requestPage = options.page ?? page;
     const requestPageSize = options.pageSize ?? pageSize;
     const pickFilter = (key: string, fallback: any) => (
       Object.prototype.hasOwnProperty.call(filterOverrides, key) ? filterOverrides[key] : fallback
     );
+
+    if (fetchAbortRef.current) {
+      fetchAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+
     if (showLoading) setLoading(true);
     try {
       const params: any = {
         page: requestPage,
         pageSize: requestPageSize,
+        sortBy: options.sortBy ?? sortBy,
+        sortOrder: options.sortOrder ?? sortOrder,
         name: pickFilter('name', searchName),
         category: pickFilter('category', filterCategory),
         ipvType: pickFilter('ipvType', filterIpv),
@@ -91,26 +120,35 @@ export default function OptimizedSources() {
         frozen: pickFilter('frozen', filterFrozen)
       };
 
-      const res = await api.get('/api/optimizer', { params });
+      const res = await api.get('/api/optimizer', { params, signal: controller.signal });
       setData(res.data.items);
       setTotal(res.data.total);
       setFilters(res.data.filters);
       return res.data.items;
-    } catch {
+    } catch (err: any) {
+      if (err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError') return [];
       message.error('加载优化直播源失败');
       return [];
     } finally {
-      if (showLoading) setLoading(false);
+      if (fetchAbortRef.current === controller) {
+        fetchAbortRef.current = null;
+        if (showLoading) setLoading(false);
+      }
     }
   };
 
-  // Poll LLM Task status
+  // Poll LLM Task status (throttled list refresh so we don't hammer DISTINCT queries every 2s)
   const fetchTaskStatus = async () => {
     try {
       const res = await api.get('/api/optimizer/status');
       setOptStatus(res.data);
       if (res.data.running) {
-        fetchData();
+        const now = Date.now();
+        const completed = Number(res.data.completed || 0);
+        if (completed !== lastPollRefreshRef.current.completed && now - lastPollRefreshRef.current.time >= 4000) {
+          lastPollRefreshRef.current = { completed, time: now };
+          fetchData({ showLoading: false });
+        }
         if (!statusTimerRef.current) {
           statusTimerRef.current = setInterval(fetchTaskStatus, 2000);
         }
@@ -118,7 +156,9 @@ export default function OptimizedSources() {
         if (statusTimerRef.current) {
           clearInterval(statusTimerRef.current);
           statusTimerRef.current = null;
-          fetchData(); // Reload list when optimization completes
+          lastPollRefreshRef.current = { completed: -1, time: 0 };
+          fetchData({ showLoading: false }); // Reload list once when optimization completes
+          setGroupRefreshTick(t => t + 1);
         }
       }
     } catch (err) {
@@ -135,12 +175,13 @@ export default function OptimizedSources() {
     };
   // Search text is submitted explicitly; task polling owns its interval lifecycle.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pageSize, filterCategory, filterIpv, filterIsp, filterSubscription, filterStatus, filterFrozen]);
+  }, [page, pageSize, sortBy, sortOrder, filterCategory, filterIpv, filterIsp, filterSubscription, filterStatus, filterFrozen]);
 
   useEffect(() => {
     const timers = singleTestTimersRef.current;
     return () => {
       Object.values(timers).forEach(clearInterval);
+      if (fetchAbortRef.current) fetchAbortRef.current.abort();
     };
   }, []);
 
@@ -216,8 +257,10 @@ export default function OptimizedSources() {
     setFilterSubscription(undefined);
     setFilterStatus(undefined);
     setFilterFrozen(undefined);
+    setSortBy('id');
+    setSortOrder('ASC');
     setPage(1);
-    fetchData({ page: 1, filters: resetFilters });
+    fetchData({ page: 1, filters: resetFilters, sortBy: 'id', sortOrder: 'ASC' });
   };
 
   const resetPageAndSetFilter = <T,>(setter: (value: T) => void) => (value: T) => {
@@ -256,24 +299,25 @@ export default function OptimizedSources() {
     }
   };
 
-  // Trigger full LLM optimization
-  const handleTriggerFullLlm = async () => {
+  // Trigger full optimization (mode: 'rules_only' | 'rules_then_llm' | 'llm_only')
+  const handleTriggerOptimize = async (mode: 'rules_only' | 'rules_then_llm' | 'llm_only' = 'rules_then_llm') => {
     try {
-      await api.post('/api/optimizer/run');
+      const res = await api.post('/api/optimizer/run', { mode });
+      setRulesDirty(false);
       setData([]);
       setTotal(0);
-      message.success('已清空旧优化结果，并启动大模型归一化优化任务');
+      message.success(res.data.message || '已启动优化任务');
       fetchTaskStatus();
     } catch (err: any) {
-      message.error(err.response?.data?.error || '启动大模型优化失败');
+      message.error(err.response?.data?.error || '启动优化失败');
     }
   };
 
-  // Trigger incremental LLM optimization
-  const handleTriggerIncrementalLlm = async () => {
+  // Trigger incremental optimization (rules first, LLM only for unmatched)
+  const handleTriggerIncrementalLlm = async (mode: 'rules_only' | 'rules_then_llm' = 'rules_then_llm') => {
     try {
-      await api.post('/api/optimizer/run-incremental');
-      message.success('已启动增量优化任务，将保留现有优化结果');
+      const res = await api.post('/api/optimizer/run-incremental', { mode });
+      message.success(res.data.message || '已启动增量优化任务');
       fetchTaskStatus();
     } catch (err: any) {
       message.error(err.response?.data?.error || '启动增量优化失败');
@@ -320,7 +364,8 @@ export default function OptimizedSources() {
       url: record.url,
       category: record.category ? [record.category] : [],
       tvg_logo: record.tvg_logo,
-      status: record.status || 'unknown'
+      status: record.status || 'unknown',
+      saveRule: true
     });
     setEditModalOpen(true);
   };
@@ -330,23 +375,41 @@ export default function OptimizedSources() {
 
     try {
       const values = await editForm.validateFields();
-      await api.put(`/api/optimizer/${editingItem.id}`, {
-        category: Array.isArray(values.category) ? values.category[0] : values.category
+      const res = await api.put(`/api/optimizer/${editingItem.id}`, {
+        name: values.name,
+        category: Array.isArray(values.category) ? values.category[0] : values.category,
+        saveRule: !!values.saveRule
       });
-      message.success('优化直播源分组修改成功');
+      message.success(res.data?.message || '优化直播源修改成功');
       setEditModalOpen(false);
       setEditingItem(null);
       fetchData();
+      setGroupRefreshTick(t => t + 1);
     } catch (err: any) {
+      if (err?.errorFields) return;
       message.error(err.response?.data?.error || '保存失败');
     }
   };
 
   // Copy link utility
   const copyToClipboard = (text: string) => {
-    navigator.clipboard.writeText(text);
-    message.success('流链接已复制');
+    copyText(text, '流链接已复制');
   };
+
+  const handleMarkInactiveFromPreview = async (record: any) => {
+    const origId = record?.original_source_id || record?.id;
+    if (!origId) return;
+    try {
+      const res = await api.patch(`/api/sources/${origId}/status`, { status: 'inactive' });
+      message.success(res.data?.message || '已标记为失效');
+      fetchData({ showLoading: false });
+      setGroupRefreshTick(t => t + 1);
+    } catch (err: any) {
+      message.error(err.response?.data?.error || '标记失败');
+    }
+  };
+
+  const previewIndex = previewRecord ? data.findIndex(item => item.id === previewRecord.id) : -1;
 
   // Columns definition
   const columns = [
@@ -356,6 +419,8 @@ export default function OptimizedSources() {
       key: 'name',
       align: 'center' as const,
       width: 140,
+      sorter: true,
+      sortOrder: sortBy === 'name' ? (sortOrder === 'ASC' ? 'ascend' as const : 'descend' as const) : null,
       render: (text: string, record: any) => {
         const isFrozen = isFutureBeijingTime(record.frozen_until);
         return (
@@ -412,6 +477,8 @@ export default function OptimizedSources() {
       key: 'status',
       align: 'center' as const,
       width: 85,
+      sorter: true,
+      sortOrder: sortBy === 'status' ? (sortOrder === 'ASC' ? 'ascend' as const : 'descend' as const) : null,
       render: (text: string) => {
         if (text === 'active') return <Badge status="success" text="有效" />;
         if (text === 'inactive') return <Badge status="error" text="失效" />;
@@ -436,6 +503,8 @@ export default function OptimizedSources() {
       key: 'delay',
       align: 'center' as const,
       width: 80,
+      sorter: true,
+      sortOrder: sortBy === 'delay' ? (sortOrder === 'ASC' ? 'ascend' as const : 'descend' as const) : null,
       render: (val: number, record: any) => {
         if (val === undefined || val === null || val === -1 || record.status === 'unknown') return <Text type="secondary">-</Text>;
         return <Text type={val > 300 ? 'warning' : 'success'}>{val} ms</Text>;
@@ -447,6 +516,8 @@ export default function OptimizedSources() {
       key: 'speed',
       align: 'center' as const,
       width: 95,
+      sorter: true,
+      sortOrder: sortBy === 'speed' ? (sortOrder === 'ASC' ? 'ascend' as const : 'descend' as const) : null,
       render: (val: number, record: any) => {
         if (val === undefined || val === null || !val || record.status === 'unknown') return <Text type="secondary">-</Text>;
         return <Text strong>{val.toFixed(2)} MB/s</Text>;
@@ -475,6 +546,8 @@ export default function OptimizedSources() {
       align: 'center' as const,
       width: 105,
       responsive: ['lg'] as any,
+      sorter: true,
+      sortOrder: sortBy === 'last_tested_at' ? (sortOrder === 'ASC' ? 'ascend' as const : 'descend' as const) : null,
       render: (val: string) => {
         if (!val) return <Text type="secondary">-</Text>;
         return <Text type="secondary" style={{ fontSize: 11 }}>{formatBeijingTime(val)}</Text>;
@@ -524,26 +597,38 @@ export default function OptimizedSources() {
       {/* Header */}
       <div className="responsive-page-header">
         <div>
-          <Title level={3} style={{ margin: 0 }}>大模型优化直播源</Title>
-          <Text type="secondary">使用大模型进行频道名称清洗、去除广告文本，并自动归一化频道分组。</Text>
+          <Title level={3} style={{ margin: 0 }}>智能优化直播源</Title>
+          <Text type="secondary">优先使用屏蔽词、映射表与关键词规则（0 Token 消耗），仅将去重后的未命中频道交给大模型并自动沉淀。</Text>
         </div>
         <Space wrap className="responsive-actions">
           <Popconfirm
-            title="确定要全部优化吗？"
-            description="这会先清空现有优化结果，再读取所有有效原始直播源重新生成优化数据。"
-            onConfirm={handleTriggerFullLlm}
-            okText="全部优化"
+            title="执行纯规则优化（0 Token 消耗）？"
+            description="仅使用屏蔽词、名称/分组映射、内置 CCTV/4K 规则和关键词归组，不调用大模型，秒级完成。"
+            onConfirm={() => handleTriggerOptimize('rules_only')}
+            okText="纯规则优化"
+            cancelText="取消"
+            okButtonProps={{ loading: optStatus.running }}
+          >
+            <Button icon={<ThunderboltOutlined />} loading={optStatus.running}>
+              纯规则优化 (0 消耗)
+            </Button>
+          </Popconfirm>
+          <Popconfirm
+            title="执行智能全量优化（规则优先）？"
+            description="先用规则/屏蔽词/AI 沉淀缓存处理，仅将未命中且去重后的新频道送大模型并沉淀回规则库。"
+            onConfirm={() => handleTriggerOptimize('rules_then_llm')}
+            okText="开始优化"
             cancelText="取消"
             okButtonProps={{ loading: optStatus.running }}
           >
             <Button type="primary" icon={<PlayCircleOutlined />} loading={optStatus.running}>
-              全部优化
+              规则优先优化
             </Button>
           </Popconfirm>
           <Popconfirm
             title="确定要增量优化吗？"
-            description="只会优化尚未进入优化列表、且状态有效的原始直播源；不会清空现有优化结果。"
-            onConfirm={handleTriggerIncrementalLlm}
+            description="只会优化尚未进入优化列表的有效源；依然规则优先、未命中才调大模型。"
+            onConfirm={() => handleTriggerIncrementalLlm('rules_then_llm')}
             okText="增量优化"
             cancelText="取消"
             okButtonProps={{ loading: optStatus.running }}
@@ -565,6 +650,55 @@ export default function OptimizedSources() {
           </Popconfirm>
         </Space>
       </div>
+
+      {/* Last run savings summary */}
+      {!optStatus.running && optStatus.stats && (
+        <Alert
+          type="success"
+          showIcon
+          message={optStatus.message}
+          description={
+            <Space wrap size={12} style={{ fontSize: 12 }}>
+              <span>广告屏蔽：{optStatus.stats.matchedByBlock}</span>
+              <span>手工映射：{optStatus.stats.matchedByNameMap}</span>
+              <span>AI 沉淀命中：{optStatus.stats.matchedByLearned}</span>
+              <span>CCTV 内置：{optStatus.stats.matchedByBuiltin}</span>
+              <span>关键词/分组：{optStatus.stats.matchedByKeyword + optStatus.stats.matchedByCategoryMap}</span>
+              <span>送大模型（去重）：{optStatus.stats.llmUniqueCount}</span>
+              <span>节省调用：<strong>{optStatus.stats.savedPct}%</strong></span>
+            </Space>
+          }
+        />
+      )}
+
+      <Tabs
+        activeKey={activeTab}
+        onChange={setActiveTab}
+        items={[
+          { key: 'list', label: `优化结果列表 (${total})` },
+          { key: 'rules', label: <span><SettingOutlined style={{ marginRight: 6 }} />映射与屏蔽规则库</span> }
+        ]}
+      />
+
+      {rulesDirty && activeTab === 'list' && (
+        <Alert
+          type="info"
+          showIcon
+          message="规则库刚刚有更新"
+          action={
+            <Button size="small" type="primary" loading={optStatus.running} onClick={() => handleTriggerOptimize('rules_only')}>
+              纯规则重跑 (0 消耗)
+            </Button>
+          }
+          closable
+          onClose={() => setRulesDirty(false)}
+        />
+      )}
+
+      {activeTab === 'rules' ? (
+        <OptimizeRulesPanel onRulesChanged={() => setRulesDirty(true)} />
+      ) : (
+        <Space orientation="vertical" size="large" style={{ width: '100%' }}>
 
       {/* LLM Run Progress */}
       {optStatus.running && (
@@ -691,13 +825,33 @@ export default function OptimizedSources() {
           {/* Action Buttons */}
           <Col xs={12} md={6} className="filter-action-col">
             <Space wrap>
-              <Button type="primary" onClick={handleSearch}>筛选</Button>
-              <Button onClick={handleReset}>重置</Button>
+              <Button type="primary" onClick={() => { handleSearch(); setGroupRefreshTick(t => t + 1); }}>筛选</Button>
+              <Button onClick={() => { handleReset(); setGroupRefreshTick(t => t + 1); }}>重置</Button>
+              <Segmented
+                size="small"
+                value={viewMode}
+                onChange={(v) => setViewMode(v as 'flat' | 'grouped')}
+                options={[
+                  { label: '平铺线路', value: 'flat' },
+                  { label: '按频道聚合', value: 'grouped' }
+                ]}
+              />
             </Space>
           </Col>
         </Row>
       </Card>
 
+      {viewMode === 'grouped' ? (
+        <ChannelGroupsView
+          mode="optimized"
+          searchName={searchName}
+          category={filterCategory}
+          status={filterStatus}
+          refreshTick={groupRefreshTick}
+          onPreview={(line) => { setPreviewRecord(line); setPreviewOpen(true); }}
+        />
+      ) : (
+        <>
       {/* Bulk Operations Toolbar */}
       {selectedRowKeys.length > 0 && (
         <div className="bulk-toolbar animate-fade-in">
@@ -724,12 +878,24 @@ export default function OptimizedSources() {
             dataSource={data}
             loading={loading}
             rowKey="id"
+            onChange={(pag, _filters, sorter: any) => {
+              if (pag.current && pag.current !== page) setPage(pag.current);
+              if (pag.pageSize && pag.pageSize !== pageSize) setPageSize(pag.pageSize);
+              if (sorter && !Array.isArray(sorter)) {
+                if (sorter.order && sorter.field) {
+                  setSortBy(String(sorter.field));
+                  setSortOrder(sorter.order === 'descend' ? 'DESC' : 'ASC');
+                } else {
+                  setSortBy('id');
+                  setSortOrder('ASC');
+                }
+              }
+            }}
             pagination={{
               current: page,
               pageSize: pageSize,
               total: total,
-              showSizeChanger: true,
-              onChange: (p, ps) => { setPage(p); setPageSize(ps); }
+              showSizeChanger: true
             }}
             scroll={{ x: 'max-content' }}
           />
@@ -790,18 +956,7 @@ export default function OptimizedSources() {
 
               <div 
                 onClick={() => copyToClipboard(record.url)}
-                className="url-clickable-cell"
-                style={{ 
-                  fontSize: '11px', 
-                  background: 'rgba(255,255,255,0.02)', 
-                  padding: '4px 8px', 
-                  borderRadius: '4px',
-                  border: '1px solid rgba(255,255,255,0.04)',
-                  overflow: 'hidden', 
-                  textOverflow: 'ellipsis', 
-                  whiteSpace: 'nowrap',
-                  marginBottom: 8
-                }}
+                className="url-clickable-cell mobile-url-box"
               >
                 {record.url}
               </div>
@@ -848,6 +1003,8 @@ export default function OptimizedSources() {
           />
         </div>
       </div>
+        </>
+      )}
 
       {/* Edit Modal */}
       <Modal
@@ -863,7 +1020,7 @@ export default function OptimizedSources() {
       >
         <Form form={editForm} layout="vertical" style={{ marginTop: 16 }}>
           <Form.Item name="name" label="频道名称" rules={[{ required: true, message: '请输入频道名称' }]}>
-            <Input disabled placeholder="例如: CCTV-1" />
+            <Input placeholder="例如: CCTV-1" />
           </Form.Item>
           <Form.Item name="url" label="频道流地址" rules={[{ required: true, message: '请输入流 URL' }]}>
             <Input disabled placeholder="http://..." />
@@ -874,6 +1031,9 @@ export default function OptimizedSources() {
                 <Select.Option key={c} value={c}>{c}</Select.Option>
               ))}
             </Select>
+          </Form.Item>
+          <Form.Item name="saveRule" valuePropName="checked" style={{ marginBottom: 12 }}>
+            <Checkbox>同时沉淀为原名映射规则（将影响后续所有同原名频道的优化结果，0 大模型消耗）</Checkbox>
           </Form.Item>
           <Form.Item name="tvg_logo" label="台标 URL">
             <Input disabled placeholder="http://.../logo.png" />
@@ -892,14 +1052,24 @@ export default function OptimizedSources() {
       {/* Video Preview Modal */}
       <VideoPreviewModal
         open={previewOpen}
+        sourceId={previewRecord?.original_source_id || previewRecord?.id}
         url={
           previewRecord?.url?.includes('.flv') || previewRecord?.channel_id?.startsWith('fengshows-')
-            ? `/stream/flv/${previewRecord.id}`
+            ? `/stream/flv/${previewRecord.original_source_id || previewRecord.id}`
             : (previewRecord?.url || '')
         }
         title={previewRecord ? `${previewRecord.name} — 预览` : '频道预览'}
         onClose={() => { setPreviewOpen(false); setPreviewRecord(null); }}
+        hasPrev={previewIndex > 0}
+        hasNext={previewIndex >= 0 && previewIndex < data.length - 1}
+        onPrev={() => { if (previewIndex > 0) setPreviewRecord(data[previewIndex - 1]); }}
+        onNext={() => { if (previewIndex >= 0 && previewIndex < data.length - 1) setPreviewRecord(data[previewIndex + 1]); }}
+        onRetest={previewRecord ? () => handleTestSingle(previewRecord) : undefined}
+        retesting={Boolean(previewRecord && testingOptimizedIds.includes(previewRecord.id))}
+        onMarkInactive={previewRecord ? () => handleMarkInactiveFromPreview(previewRecord) : undefined}
       />
+        </Space>
+      )}
     </Space>
   );
 }

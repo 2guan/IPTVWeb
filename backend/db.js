@@ -4,6 +4,7 @@ import path from 'node:path';
 import bcrypt from 'bcryptjs';
 import { DEFAULT_LLM_OPTIMIZE_PROMPT } from './defaults.js';
 import { buildChannelId, ensureChannelId, getChannelIdentitySignatures } from './channelIdentity.js';
+import { seedDefaultOptimizeRules } from './optimizeRules.js';
 
 const dbPath = process.env.DATABASE_PATH || './data/iptv.sqlite';
 const dbDir = path.dirname(dbPath);
@@ -14,6 +15,18 @@ if (!fs.existsSync(dbDir)) {
 }
 
 const db = new DatabaseSync(dbPath);
+
+// Enable WAL (with fallback to DELETE on restricted filesystems), busy_timeout, and foreign_keys
+try {
+  db.exec('PRAGMA journal_mode = WAL;');
+} catch {
+  try { db.exec('PRAGMA journal_mode = DELETE;'); } catch {}
+}
+try {
+  db.exec('PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA busy_timeout = 5000;');
+  db.exec('PRAGMA foreign_keys = ON;');
+} catch {}
 
 export function initDb() {
   // Create users table
@@ -151,6 +164,24 @@ export function initDb() {
     );
   `);
 
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS channel_optimize_rules (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      rule_type TEXT NOT NULL,
+      match_pattern TEXT NOT NULL,
+      target_name TEXT DEFAULT '',
+      target_category TEXT DEFAULT '',
+      priority INTEGER DEFAULT 100,
+      enabled INTEGER DEFAULT 1,
+      hit_count INTEGER DEFAULT 0,
+      source TEXT DEFAULT 'manual',
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(rule_type, match_pattern)
+    );
+    CREATE INDEX IF NOT EXISTS idx_optimize_rules_lookup
+      ON channel_optimize_rules(rule_type, enabled, priority);
+  `);
+
   // Seed default admin user
   const checkAdmin = db.prepare('SELECT id FROM users WHERE username = ?').get('admin');
   if (!checkAdmin) {
@@ -227,8 +258,32 @@ export function initDb() {
     }
   }
 
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_sources_status ON sources(status);
+    CREATE INDEX IF NOT EXISTS idx_sources_category ON sources(category);
+    CREATE INDEX IF NOT EXISTS idx_sources_subscription_id ON sources(subscription_id);
+    CREATE INDEX IF NOT EXISTS idx_sources_url ON sources(url);
+    CREATE INDEX IF NOT EXISTS idx_sources_channel_id ON sources(channel_id);
+    CREATE INDEX IF NOT EXISTS idx_sources_origin ON sources(origin);
+    CREATE INDEX IF NOT EXISTS idx_sources_frozen_until ON sources(frozen_until);
+    CREATE INDEX IF NOT EXISTS idx_sources_ipv_type ON sources(ipv_type);
+    CREATE INDEX IF NOT EXISTS idx_sources_status_category ON sources(status, category);
+
+    CREATE INDEX IF NOT EXISTS idx_opt_original_source_id ON optimized_sources(original_source_id);
+    CREATE INDEX IF NOT EXISTS idx_opt_status ON optimized_sources(status);
+    CREATE INDEX IF NOT EXISTS idx_opt_category ON optimized_sources(category);
+    CREATE INDEX IF NOT EXISTS idx_opt_name ON optimized_sources(name);
+    CREATE INDEX IF NOT EXISTS idx_opt_subscription_id ON optimized_sources(subscription_id);
+    CREATE INDEX IF NOT EXISTS idx_opt_ipv_type ON optimized_sources(ipv_type);
+    CREATE INDEX IF NOT EXISTS idx_opt_status_category ON optimized_sources(status, category);
+
+    DELETE FROM optimized_sources
+    WHERE original_source_id NOT IN (SELECT id FROM sources);
+  `);
+
   seedMiguEpgSource();
   seedDefaultSubscriptions();
+  seedDefaultOptimizeRules();
   migrateLegacyMiguSettingsToSubscription();
   backfillChannelIds();
   repairMiguSources();
@@ -297,36 +352,44 @@ function migrateLegacyMiguSettingsToSubscription() {
 }
 
 function backfillChannelIds() {
-  const updateSource = db.prepare('UPDATE sources SET channel_id = ? WHERE id = ?');
-  const sources = db.prepare(`
+  const missingSources = db.prepare(`
     SELECT s.id, s.name, s.category, s.origin, s.subscription_id, sub.name AS subscription_name, s.url, s.channel_id
     FROM sources s
     LEFT JOIN subscriptions sub ON sub.id = s.subscription_id
+    WHERE s.channel_id IS NULL OR TRIM(s.channel_id) = ''
   `).all();
-  for (const source of sources) {
-    const channelId = resolveStableChannelId(source);
-    if (!source.channel_id || !String(source.channel_id).trim()) {
-      updateSource.run(channelId, source.id);
-    }
-  }
 
-  const updateOptimized = db.prepare('UPDATE optimized_sources SET channel_id = ? WHERE id = ?');
-  const optimizedSources = db.prepare(`
+  const missingOptimized = db.prepare(`
     SELECT os.id, os.name, os.category, os.origin, os.subscription_id, sub.name AS subscription_name,
            os.url, os.channel_id, s.channel_id AS source_channel_id
     FROM optimized_sources os
     LEFT JOIN sources s ON s.id = os.original_source_id
     LEFT JOIN subscriptions sub ON sub.id = os.subscription_id
+    WHERE os.channel_id IS NULL OR TRIM(os.channel_id) = ''
   `).all();
-  for (const source of optimizedSources) {
-    const channelId = ensureChannelId({
-      ...source,
-      channel_id: source.source_channel_id || source.channel_id
-    });
-    rememberChannelIdentity({ ...source, channel_id: channelId });
-    if (!source.channel_id || !String(source.channel_id).trim()) {
+
+  if (missingSources.length === 0 && missingOptimized.length === 0) return;
+
+  const updateSource = db.prepare('UPDATE sources SET channel_id = ? WHERE id = ?');
+  const updateOptimized = db.prepare('UPDATE optimized_sources SET channel_id = ? WHERE id = ?');
+
+  db.exec('BEGIN TRANSACTION');
+  try {
+    for (const source of missingSources) {
+      updateSource.run(resolveStableChannelId(source), source.id);
+    }
+    for (const source of missingOptimized) {
+      const channelId = ensureChannelId({
+        ...source,
+        channel_id: source.source_channel_id || source.channel_id
+      });
+      rememberChannelIdentity({ ...source, channel_id: channelId });
       updateOptimized.run(channelId, source.id);
     }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
   }
 }
 

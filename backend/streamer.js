@@ -3,8 +3,9 @@ import path from 'path';
 import { spawn } from 'child_process';
 import { query, queryOne, run } from './db.js';
 import { buildStreamHeaders } from './playlist.js';
+import { HLS_ROOT as CONFIG_HLS_ROOT } from './config.js';
 
-export const HLS_ROOT = path.resolve('./data/streams/hls');
+export const HLS_ROOT = CONFIG_HLS_ROOT;
 
 const runningStreams = new Map();
 const lastStates = new Map();
@@ -359,4 +360,16 @@ export function initStreamIdleMonitor() {
       }
     }
   }, 15000);
+}
+
+export function stopAllStreams() {
+  if (idleTimer) {
+    clearInterval(idleTimer);
+    idleTimer = null;
+  }
+  for (const sourceId of [...runningStreams.keys()]) {
+    try {
+      stopStream(sourceId, '服务关闭，停止推流');
+    } catch {}
+  }
 }

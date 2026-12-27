@@ -2,14 +2,23 @@ import db, { run, query, queryOne } from './db.js';
 import { DEFAULT_LLM_OPTIMIZE_PROMPT } from './defaults.js';
 import { ensureChannelId } from './channelIdentity.js';
 import { isMiguSource } from './tester.js';
+import { bumpPlaylistVersion } from './utils/cache.js';
+import {
+  loadCompiledRules,
+  matchSourceWithRules,
+  flushRuleHits,
+  recordLearnedRules
+} from './optimizeRules.js';
 
 // Global active optimization status
 export const optimizerStatus = {
   running: false,
+  mode: 'rules_then_llm',
   total: 0,
   completed: 0,
   saved: 0,
-  message: ''
+  message: '',
+  stats: null
 };
 
 // Helper to clean LLM markdown wrappers and reasoning tokens
@@ -276,6 +285,63 @@ export function normalizeOptimizedCategory(rawCategory, channelName = '') {
   return mapped || '其它';
 }
 
+/**
+ * Deterministic post-normalization for LLM-optimized channel names.
+ * Prevents CCTV/CGTN duplicates like "CCTV1" vs "CCTV-1", "CCTV5+体育赛事" vs "CCTV-5+",
+ * "CCTV4K" vs "CCTV-4K", "CGTN西语" vs "CGTN西班牙语", while keeping sports titles intact.
+ */
+export function normalizeOptimizedName(rawName) {
+  let name = String(rawName ?? '').trim();
+  if (!name) return '';
+
+  // Strip trailing resolution/quality parenthetical tags e.g. "CCTV-1 (1080p)" -> "CCTV-1"
+  const stripped = name
+    .replace(/\s*[\(\[（【](?:4k|8k|hd|fhd|uhd|sd|1080p|720p|540p|480p|高清|超清|标清|蓝光|原画|备用?|主线|ipv[46])[\)\]）】]\s*$/i, '')
+    .trim();
+  const upper = stripped.toUpperCase();
+
+  // Only normalize names that start with CCTV / CGTN (leaves sports event titles untouched)
+  if (/^CCTV(?![A-Za-z])/.test(upper)) {
+    const m4k = stripped.match(/^CCTV[\s\-_]*0*([48]K)(?:\s*超高清|\s*UHD|\s*SDR|\s*HDR)?$/i);
+    if (m4k) return `CCTV-${m4k[1].toUpperCase()}`;
+
+    const m16_4k = stripped.match(/^CCTV[\s\-_]*0*16[\s\-_]*(?:4K|奥林匹克\s*4K)(?:\s*超高清)?$/i);
+    if (m16_4k) return 'CCTV-16 4K';
+
+    const m4Region = stripped.match(/^CCTV[\s\-_]*0*4[\s\-_]*(欧洲|美洲|中文国际\s*(欧洲|美洲))(?:台|频道)?$/i);
+    if (m4Region) {
+      const region = m4Region[2] || m4Region[1];
+      return `CCTV-4${region}`;
+    }
+
+    const mNum = stripped.match(/^CCTV[\s\-_]*0*(\d{1,2})(\+)?[\s\-_]*(综合|财经|综艺|中文国际|体育赛事|体育|电影|国防军事|军事|电视剧|纪录|记录|科教|戏曲|社会与法|新闻|少儿|音乐|奥林匹克|农业农村|高清|超清|HD|FHD)?$/i);
+    if (mNum) {
+      const num = Number(mNum[1]);
+      if (num >= 1 && num <= 17) {
+        return `CCTV-${num}${mNum[2] || ''}`;
+      }
+    }
+
+    // Non-numbered CCTV channels (e.g. CCTV-第一剧场 -> CCTV第一剧场)
+    const mNamed = stripped.match(/^CCTV[\s\-_]+([\u4e00-\u9fff·]+)$/i);
+    if (mNamed) return `CCTV${mNamed[1]}`;
+
+    return stripped;
+  }
+
+  if (/^CGTN(?![A-Za-z])/.test(upper)) {
+    const rest = stripped.replace(/^CGTN[\s\-_]*/i, '').trim();
+    if (!rest) return 'CGTN';
+    if (rest === '西语' || rest === '西班牙语') return 'CGTN西班牙语';
+    if (rest === '阿语' || rest === '阿拉伯语') return 'CGTN阿拉伯语';
+    if (rest === '外语纪录' || rest === '纪录' || rest === '记录') return 'CGTN纪录';
+    if (rest === '法语' || rest === '俄语') return `CGTN${rest}`;
+    return `CGTN${rest}`;
+  }
+
+  return name;
+}
+
 function saveOptimizedResults(items, replaceSourceIds = []) {
   if (!Array.isArray(items)) return 0;
 
@@ -322,7 +388,7 @@ function saveOptimizedResults(items, replaceSourceIds = []) {
 
     rowsBySourceId.set(sourceKey, {
       id: sourceId,
-      name: item.name,
+      name: normalizeOptimizedName(item.name),
       category: normalizeOptimizedCategory(item.category, item.name)
     });
   }
@@ -337,7 +403,7 @@ function saveOptimizedResults(items, replaceSourceIds = []) {
     if (!orig) continue;
     rowsBySourceId.set(sourceKey, {
       id: orig.id,
-      name: orig.name,
+      name: normalizeOptimizedName(orig.name),
       category: normalizeOptimizedCategory(orig.category, orig.name)
     });
   }
@@ -346,18 +412,30 @@ function saveOptimizedResults(items, replaceSourceIds = []) {
   try {
     deleteOptimizedSourcesByOriginalIds(normalizedReplaceIds);
 
+    // Preload original source rows in batches to eliminate N+1 queryOne calls
+    const originalsById = new Map();
+    const targetIds = [...rowsBySourceId.values()].map(item => item.id);
+    const loadBatchSize = 500;
+    for (let i = 0; i < targetIds.length; i += loadBatchSize) {
+      const batch = targetIds.slice(i, i + loadBatchSize);
+      const placeholders = batch.map(() => '?').join(',');
+      const rows = query(`SELECT * FROM sources WHERE id IN (${placeholders})`, ...batch);
+      for (const r of rows) originalsById.set(r.id, r);
+    }
+
+    const insertStmt = db.prepare(`
+      INSERT INTO optimized_sources (
+        original_source_id, name, category, url, origin, subscription_id,
+        channel_id, tvg_logo, request_headers, catchup, ipv_type, region, isp, status, delay, speed, resolution, codec
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
     for (const item of rowsBySourceId.values()) {
-      // Fetch original attributes
-      const orig = queryOne("SELECT * FROM sources WHERE id = ?", item.id);
+      const orig = originalsById.get(item.id);
       if (!orig) continue;
 
       const isMigu = isMiguSource(orig);
-      run(`
-        INSERT INTO optimized_sources (
-          original_source_id, name, category, url, origin, subscription_id, 
-          channel_id, tvg_logo, request_headers, catchup, ipv_type, region, isp, status, delay, speed, resolution, codec
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `,
+      insertStmt.run(
         orig.id, item.name, item.category, orig.url, orig.origin, orig.subscription_id,
         previousChannelIds.get(orig.id) || ensureChannelId(orig),
         orig.tvg_logo, orig.request_headers, orig.catchup, orig.ipv_type,
@@ -381,32 +459,46 @@ function saveOptimizedResults(items, replaceSourceIds = []) {
 }
 
 /**
- * Run LLM Live Source Optimization in the background
+ * Run Rule-First + optional LLM Live Source Optimization in the background.
+ * Modes:
+ *   - 'rules_only': zero LLM cost (blocklist + mappings + built-in rules + normalized fallback)
+ *   - 'rules_then_llm' (default): match rules/keywords/learned mappings first; only send
+ *     deduplicated unmatched channels to the LLM, and auto-learn responses for future 0-token runs.
+ *   - 'llm_only': legacy mode — send all valid channels straight to LLM (still normalizes & learns).
  */
 export async function runLlmOptimization(options = {}) {
   if (optimizerStatus.running) {
-    throw new Error('LLM optimization task is already running');
+    throw new Error('优化任务已经在后台运行中');
   }
 
-  const { incremental = false } = options;
+  const { incremental = false, mode: requestedMode = 'rules_then_llm' } = options;
+  const validModes = new Set(['rules_only', 'rules_then_llm', 'llm_only']);
+  let mode = validModes.has(requestedMode) ? requestedMode : 'rules_then_llm';
 
   optimizerStatus.running = true;
+  optimizerStatus.mode = mode;
   optimizerStatus.total = 0;
   optimizerStatus.completed = 0;
   optimizerStatus.saved = 0;
-  optimizerStatus.message = '正在加载直播源数据...';
+  optimizerStatus.stats = null;
+  optimizerStatus.message = '正在加载直播源与优化规则...';
 
   try {
-    // 1. Get LLM Settings
+    // 1. Read LLM settings (only required when calling LLM)
     const apiKey = queryOne("SELECT value FROM settings WHERE key = 'llmApiKey'")?.value || '';
     const baseUrl = queryOne("SELECT value FROM settings WHERE key = 'llmBaseUrl'")?.value || '';
     const modelName = queryOne("SELECT value FROM settings WHERE key = 'llmModelName'")?.value || '';
+    const hasLlmConfig = Boolean(apiKey && baseUrl && modelName);
 
-    if (!apiKey || !baseUrl || !modelName) {
+    if (mode === 'llm_only' && !hasLlmConfig) {
       throw new Error('大模型配置不完整，请先在系统设置中保存配置');
     }
+    if (mode === 'rules_then_llm' && !hasLlmConfig) {
+      mode = 'rules_only';
+      optimizerStatus.mode = 'rules_only';
+    }
 
-    // 2. Fetch valid sources. Incremental mode skips sources already present in optimized results.
+    // 2. Fetch valid sources
     const miguWhereClause = `
       (s.status = 'active'
        OR s.origin = 'migu'
@@ -432,6 +524,7 @@ export async function runLlmOptimization(options = {}) {
           LEFT JOIN subscriptions sub ON s.subscription_id = sub.id
           WHERE ${miguWhereClause}
         `);
+
     if (activeSources.length === 0) {
       throw new Error(incremental
         ? '数据库中没有可增量优化的有效原始直播源'
@@ -440,107 +533,202 @@ export async function runLlmOptimization(options = {}) {
     }
 
     optimizerStatus.total = activeSources.length;
-    optimizerStatus.message = `共发现 ${activeSources.length} 个${incremental ? '待增量优化的' : ''}有效直播源，开始分批上传大模型优化...`;
 
-    // 3. Process in chunks to prevent LLM timeout or context limit
-    const chunkSize = parseInt(queryOne("SELECT value FROM settings WHERE key = 'llmChunkSize'")?.value || '80');
+    const stats = {
+      mode,
+      total: activeSources.length,
+      matchedByBlock: 0,
+      matchedByNameMap: 0,
+      matchedByLearned: 0,
+      matchedByBuiltin: 0,
+      matchedByKeyword: 0,
+      matchedByCategoryMap: 0,
+      fallbackKept: 0,
+      sentToLlm: 0,
+      llmUniqueCount: 0,
+      learnedSaved: 0,
+      savedPct: 0
+    };
+
     let savedTotal = 0;
+    const hitCounts = new Map();
+    const recordHit = (ruleId) => {
+      if (!ruleId) return;
+      hitCounts.set(ruleId, (hitCounts.get(ruleId) || 0) + 1);
+    };
 
-    const systemPrompt = queryOne("SELECT value FROM settings WHERE key = 'llmOptimizePrompt'")?.value || DEFAULT_LLM_OPTIMIZE_PROMPT;
-    const enableThinking = ['1', 'true'].includes(
-      String(queryOne("SELECT value FROM settings WHERE key = 'llmEnableThinking'")?.value || '0').toLowerCase()
-    );
+    // 3. Phase 1: Rule / mapping / keyword matching (instant, 0 token cost)
+    const ruleMatchedResults = [];
+    const ruleMatchedIds = [];
+    const unmatchedSources = [];
 
-    for (let i = 0; i < activeSources.length; i += chunkSize) {
-      if (!optimizerStatus.running) {
-        break;
+    if (mode !== 'llm_only') {
+      const compiled = loadCompiledRules();
+      for (const src of activeSources) {
+        const verdict = matchSourceWithRules(src, compiled);
+        if (verdict.action === 'delete') {
+          recordHit(verdict.ruleId);
+          stats.matchedByBlock++;
+          ruleMatchedIds.push(src.id);
+          ruleMatchedResults.push({ id: src.id, name: src.name, category: 'delete' });
+        } else if (verdict.action === 'keep') {
+          recordHit(verdict.ruleId);
+          if (verdict.matchedBy === 'name_map') stats.matchedByNameMap++;
+          else if (verdict.matchedBy === 'learned') stats.matchedByLearned++;
+          else if (verdict.matchedBy === 'builtin') stats.matchedByBuiltin++;
+          else if (verdict.matchedBy === 'keyword') stats.matchedByKeyword++;
+          else if (verdict.matchedBy === 'category_map') stats.matchedByCategoryMap++;
+
+          ruleMatchedIds.push(src.id);
+          ruleMatchedResults.push({ id: src.id, name: verdict.name, category: verdict.category });
+        } else {
+          unmatchedSources.push(src);
+        }
       }
-      const chunk = activeSources.slice(i, i + chunkSize);
-      optimizerStatus.message = `正在优化第 ${i + 1} 到 ${Math.min(i + chunkSize, activeSources.length)} 个直播源...`;
 
-      try {
-        const isMimo = /mimo|xiaomi/i.test(modelName) || /mimo|xiaomi/i.test(baseUrl);
-        const requestBody = {
-          model: modelName,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: JSON.stringify(chunk) }
-          ],
-          temperature: 0.1
-        };
+      if (ruleMatchedIds.length > 0) {
+        const saved = saveOptimizedResults(ruleMatchedResults, ruleMatchedIds);
+        savedTotal += saved;
+        optimizerStatus.saved = savedTotal;
+        optimizerStatus.completed += ruleMatchedIds.length;
+      }
 
-        if (isMimo) {
-          requestBody.thinking = {
-            type: enableThinking ? 'enabled' : 'disabled'
-          };
-        } else if (enableThinking) {
-          requestBody.thinking = {
-            type: 'enabled'
-          };
+      flushRuleHits(hitCounts);
+    } else {
+      unmatchedSources.push(...activeSources);
+    }
+
+    // 4. Phase 2: Handle unmatched channels
+    if (mode === 'rules_only' && unmatchedSources.length > 0) {
+      const fallbackResults = unmatchedSources.map(src => ({
+        id: src.id,
+        name: normalizeOptimizedName(src.name),
+        category: normalizeOptimizedCategory(src.category, src.name)
+      }));
+      const saved = saveOptimizedResults(fallbackResults, unmatchedSources.map(s => s.id));
+      savedTotal += saved;
+      stats.fallbackKept = unmatchedSources.length;
+      optimizerStatus.saved = savedTotal;
+      optimizerStatus.completed += unmatchedSources.length;
+    } else if (unmatchedSources.length > 0 && optimizerStatus.running) {
+      // Deduplicate unmatched sources by (name, category) so the LLM only pays once per unique channel
+      const groupsByKey = new Map();
+      for (const src of unmatchedSources) {
+        const key = `${String(src.name || '').trim().toLowerCase()}||${String(src.category || '').trim().toLowerCase()}`;
+        if (!groupsByKey.has(key)) {
+          groupsByKey.set(key, { representative: src, members: [] });
         }
+        groupsByKey.get(key).members.push(src);
+      }
+      const uniqueGroups = [...groupsByKey.values()];
+      stats.sentToLlm = unmatchedSources.length;
+      stats.llmUniqueCount = uniqueGroups.length;
 
-        const response = await fetch(`${baseUrl}/chat/completions`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${apiKey}`
-          },
-          body: JSON.stringify(requestBody)
-        });
+      const chunkSize = Math.max(parseInt(queryOne("SELECT value FROM settings WHERE key = 'llmChunkSize'")?.value || '80', 10) || 80, 10);
+      const systemPrompt = queryOne("SELECT value FROM settings WHERE key = 'llmOptimizePrompt'")?.value || DEFAULT_LLM_OPTIMIZE_PROMPT;
+      const enableThinking = ['1', 'true'].includes(
+        String(queryOne("SELECT value FROM settings WHERE key = 'llmEnableThinking'")?.value || '0').toLowerCase()
+      );
+      const apiEndpoint = `${String(baseUrl).replace(/\/+$/, '')}/chat/completions`;
 
-        if (!response.ok) {
-          const errText = await response.text();
-          throw new Error(`API HTTP Error: ${response.status} - ${errText}`);
-        }
+      for (let i = 0; i < uniqueGroups.length; i += chunkSize) {
+        if (!optimizerStatus.running) break;
 
-        const resData = await response.json();
-        const responseText = resData.choices?.[0]?.message?.content || '';
-        let parsedResults = [];
+        const groupChunk = uniqueGroups.slice(i, i + chunkSize);
+        const payloadChunk = groupChunk.map(g => ({ id: g.representative.id, name: g.representative.name, category: g.representative.category }));
+        const allMemberIds = groupChunk.flatMap(g => g.members.map(m => m.id));
+        const repToMembers = new Map(groupChunk.map(g => [String(g.representative.id), g.members]));
+
+        optimizerStatus.message = `规则已处理 ${ruleMatchedIds.length} 条；正在大模型处理未命中频道 ${i + 1}-${Math.min(i + chunkSize, uniqueGroups.length)} / ${uniqueGroups.length}（去重后）...`;
+
         try {
-          parsedResults = parseLlmJsonResponse(responseText);
-        } catch (parseErr) {
-          console.error('LLM response JSON parse failed:', responseText);
-          throw new Error('解析大模型返回的 JSON 数据失败，请重试');
-        }
+          const isMimo = /mimo|xiaomi/i.test(modelName) || /mimo|xiaomi/i.test(baseUrl);
+          const requestBody = {
+            model: modelName,
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: JSON.stringify(payloadChunk) }
+            ],
+            temperature: 0.1
+          };
 
-        if (Array.isArray(parsedResults) && parsedResults.length > 0) {
-          const saved = saveOptimizedResults(parsedResults, chunk.map(source => source.id));
+          if (isMimo || enableThinking) {
+            requestBody.thinking = { type: enableThinking ? 'enabled' : 'disabled' };
+          }
+
+          const response = await fetch(apiEndpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${apiKey}`
+            },
+            body: JSON.stringify(requestBody),
+            signal: AbortSignal.timeout(90000)
+          });
+
+          if (!response.ok) {
+            const errText = await response.text();
+            throw new Error(`API HTTP Error: ${response.status} - ${errText.slice(0, 300)}`);
+          }
+
+          const resData = await response.json();
+          const responseText = resData.choices?.[0]?.message?.content || '';
+          const parsedResults = parseLlmJsonResponse(responseText);
+
+          // Expand each unique LLM decision back to all duplicate member IDs and auto-learn
+          const expandedResults = [];
+          const learnEntries = [];
+          for (const item of parsedResults) {
+            const members = repToMembers.get(String(normalizeSourceId(item?.id)));
+            if (!members) continue;
+            const rep = members[0];
+            learnEntries.push({ rawName: rep.name, name: item.name, category: item.category });
+            for (const m of members) {
+              expandedResults.push({ id: m.id, name: item.name, category: item.category });
+            }
+          }
+
+          if (learnEntries.length > 0) {
+            stats.learnedSaved += recordLearnedRules(learnEntries);
+          }
+
+          const saved = saveOptimizedResults(expandedResults, allMemberIds);
           savedTotal += saved;
           optimizerStatus.saved = savedTotal;
-        } else {
-          const fallbackSaved = saveOptimizedResults([], chunk.map(source => source.id));
+          optimizerStatus.completed += allMemberIds.length;
+        } catch (chunkErr) {
+          console.error(`LLM chunk optimization error (offset: ${i}):`, chunkErr);
+          const fallbackResults = allMemberIds.map(id => {
+            const orig = unmatchedSources.find(s => s.id === id);
+            return orig ? { id, name: normalizeOptimizedName(orig.name), category: normalizeOptimizedCategory(orig.category, orig.name) } : null;
+          }).filter(Boolean);
+          const fallbackSaved = saveOptimizedResults(fallbackResults, allMemberIds);
           savedTotal += fallbackSaved;
           optimizerStatus.saved = savedTotal;
+          optimizerStatus.completed += allMemberIds.length;
+          optimizerStatus.message = `大模型调用失败，已按兜底规则保留入库: ${chunkErr.message}`;
         }
-
-      } catch (chunkErr) {
-        console.error(`LLM chunk optimization error (offset: ${i}):`, chunkErr);
-        // Fallback: save chunk preserving original names and categories so channels are never dropped
-        try {
-          const fallbackSaved = saveOptimizedResults([], chunk.map(source => source.id));
-          savedTotal += fallbackSaved;
-          optimizerStatus.saved = savedTotal;
-        } catch (saveErr) {
-          console.error('Fallback save error:', saveErr);
-        }
-        optimizerStatus.completed += chunk.length;
-        optimizerStatus.message = `大模型调用失败，已按原始信息保留入库: ${chunkErr.message}`;
       }
     }
 
+    stats.savedPct = stats.total > 0
+      ? Number((((stats.total - stats.llmUniqueCount) / stats.total) * 100).toFixed(1))
+      : 0;
+    optimizerStatus.stats = stats;
+
     const isCancelled = !optimizerStatus.running;
-
-    // 4. Results have already been saved after every successful model response.
     if (isCancelled) {
-      optimizerStatus.message = `大模型优化任务已终止。已保存当前已处理的 ${savedTotal} 个规范源。`;
+      optimizerStatus.message = `优化任务已终止。已保存 ${savedTotal} 个规范源。`;
+    } else if (mode === 'rules_only') {
+      optimizerStatus.message = `纯规则优化完成（0 Token 消耗）！共 ${stats.total} 条：规则命中 ${ruleMatchedIds.length - stats.matchedByBlock} 条，屏蔽广告 ${stats.matchedByBlock} 条，兜底保留 ${stats.fallbackKept} 条，写入 ${savedTotal} 条。`;
     } else {
-      optimizerStatus.message = `大模型优化任务圆满完成！共处理 ${activeSources.length} 个源，成功保存 ${savedTotal} 个规范源。`;
+      optimizerStatus.message = `优化完成！共 ${stats.total} 条：规则/缓存直接处理 ${ruleMatchedIds.length} 条，去重送大模型仅 ${stats.llmUniqueCount} 条（节省 ${stats.savedPct}% 调用，新沉淀规则 ${stats.learnedSaved} 条），写入 ${savedTotal} 条。`;
     }
-
   } catch (error) {
-    console.error('LLM optimization failed:', error);
+    console.error('Optimization failed:', error);
     optimizerStatus.message = `优化任务失败: ${error.message}`;
   } finally {
     optimizerStatus.running = false;
+    bumpPlaylistVersion();
   }
 }

@@ -1,7 +1,11 @@
 import express from 'express';
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import fs from 'fs';
 import path from 'path';
-import { query, queryOne } from '../db.js';
+import { query } from '../db.js';
+import { EPG_DIR } from '../config.js';
+import { getPlaylistVersion, getCachedSettings } from '../utils/cache.js';
 import { formatExtinfCatchupAttributes, parseJsonObject } from '../playlist.js';
 import { ensureChannelId } from '../channelIdentity.js';
 import { resolveLibraryLogo, DEFAULT_LOGO_BASE_URL } from '../logoLibrary.js';
@@ -268,8 +272,12 @@ function buildHlsUrl(req, sourceId) {
   return `${getRequestOrigin(req)}/stream/hls/${sourceId}/index.m3u8`;
 }
 
+function loadSettingsMap() {
+  return getCachedSettings(() => Object.fromEntries(query('SELECT key, value FROM settings').map(r => [r.key, r.value])));
+}
+
 function verifyExportToken(req) {
-  const settings = Object.fromEntries(query('SELECT key, value FROM settings').map(r => [r.key, r.value]));
+  const settings = loadSettingsMap();
   const token = req.query.token;
   const configToken = settings.exportToken || '';
   if (configToken && token !== configToken) {
@@ -282,9 +290,8 @@ function verifyExportToken(req) {
  * Common export filtering and sorting logic
  */
 function getExportData(req, ipvLimit = null, defaultFormat = 'm3u') {
-  // Load settings
-  const settingsRows = query('SELECT key, value FROM settings');
-  const settings = Object.fromEntries(settingsRows.map(r => [r.key, r.value]));
+  // Load settings (cached in memory, invalidated on settings save)
+  const settings = loadSettingsMap();
 
   // 1. Verify token
   const token = req.query.token;
@@ -442,12 +449,13 @@ function formatAsM3u(req, sources) {
         })
         .map(item => {
           let streamUrl = item.url;
-          const isItemFlv = streamUrl.includes('.flv') || streamUrl.includes('fengshows.cn');
-          if (item.id && (isProxyMode || isItemFlv)) {
+          const proxySourceId = item.original_source_id || item.id;
+          const isItemFlv = streamUrl.includes('.flv') || streamUrl.includes('fengshows.cn') || streamUrl.includes('fengshows.com');
+          if (proxySourceId && (isProxyMode || isItemFlv)) {
             if (isItemFlv) {
-              streamUrl = `${origin}/stream/flv/${item.id}`;
+              streamUrl = `${origin}/stream/flv/${proxySourceId}`;
             } else if (streamUrl.includes('.m3u8')) {
-              streamUrl = `${origin}/stream/proxy/${item.id}/index.m3u8`;
+              streamUrl = `${origin}/stream/proxy/${proxySourceId}/index.m3u8`;
             }
           }
           return { src: { ...src, ...item, url: streamUrl } };
@@ -525,12 +533,13 @@ function formatAsTxt(req, sources) {
         if (!item.url || seen.has(item.url)) continue;
         seen.add(item.url);
         let streamUrl = item.url;
-        const isItemFlv = streamUrl.includes('.flv') || streamUrl.includes('fengshows.cn');
-        if (item.id && (isProxyMode || isItemFlv)) {
+        const proxySourceId = item.original_source_id || item.id;
+        const isItemFlv = streamUrl.includes('.flv') || streamUrl.includes('fengshows.cn') || streamUrl.includes('fengshows.com');
+        if (proxySourceId && (isProxyMode || isItemFlv)) {
           if (isItemFlv) {
-            streamUrl = `${origin}/stream/flv/${item.id}`;
+            streamUrl = `${origin}/stream/flv/${proxySourceId}`;
           } else if (streamUrl.includes('.m3u8')) {
-            streamUrl = `${origin}/stream/proxy/${item.id}/index.m3u8`;
+            streamUrl = `${origin}/stream/proxy/${proxySourceId}/index.m3u8`;
           }
         }
         urls.push(streamUrl);
@@ -547,16 +556,49 @@ function formatAsTxt(req, sources) {
 /**
  * General helper to send playlist responses
  */
+// Playlist response cache keyed by version + format + full query
+const exportBodyCache = new Map();
+const EXPORT_CACHE_MAX = 40;
+let exportCacheVersion = -1;
+
 function sendPlaylistResponse(req, res, format, sources) {
-  if (format === 'm3u') {
-    res.setHeader('Content-Type', 'application/x-mpegurl; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="playlist.m3u"');
-    res.send(formatAsM3u(req, sources));
-  } else {
-    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="playlist.txt"');
-    res.send(formatAsTxt(req, sources));
+  const currentVersion = getPlaylistVersion();
+  if (exportCacheVersion !== currentVersion) {
+    exportBodyCache.clear();
+    exportCacheVersion = currentVersion;
   }
+
+  const origin = getRequestOrigin(req);
+  const cacheKey = `${currentVersion}|${format}|${origin}|${req.originalUrl}`;
+  let entry = exportBodyCache.get(cacheKey);
+  if (!entry) {
+    const body = format === 'm3u' ? formatAsM3u(req, sources) : formatAsTxt(req, sources);
+    const buffer = Buffer.from(body, 'utf-8');
+    const etag = `"${crypto.createHash('md5').update(buffer).digest('hex').slice(0, 16)}"`;
+    const gzipBuffer = buffer.length > 1024 ? zlib.gzipSync(buffer) : null;
+    entry = { buffer, etag, gzipBuffer };
+    if (exportBodyCache.size >= EXPORT_CACHE_MAX) {
+      exportBodyCache.delete(exportBodyCache.keys().next().value);
+    }
+    exportBodyCache.set(cacheKey, entry);
+  }
+
+  res.setHeader('ETag', entry.etag);
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Content-Type', format === 'm3u' ? 'application/x-mpegurl; charset=utf-8' : 'text/plain; charset=utf-8');
+  res.setHeader('Content-Disposition', format === 'm3u' ? 'attachment; filename="playlist.m3u"' : 'attachment; filename="playlist.txt"');
+
+  if (req.headers['if-none-match'] === entry.etag) {
+    return res.status(304).end();
+  }
+
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  if (entry.gzipBuffer && acceptEncoding.includes('gzip')) {
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Vary', 'Accept-Encoding');
+    return res.send(entry.gzipBuffer);
+  }
+  return res.send(entry.buffer);
 }
 
 
@@ -725,18 +767,14 @@ router.get('/hls/ipv6/txt', (req, res) => {
   }
 });
 
-// 10. EPG XML /epg.xml
+// 10. EPG XML /epg.xml (persisted in ./data/epg, with legacy ./public fallback)
 router.get('/epg.xml', (req, res) => {
   try {
-    // Verify token
-    const settings = Object.fromEntries(query('SELECT key, value FROM settings').map(r => [r.key, r.value]));
-    const token = req.query.token;
-    const configToken = settings.exportToken || '';
-    if (configToken && token !== configToken) {
-      return res.status(403).send('403 Forbidden: Invalid export token');
-    }
+    verifyExportToken(req);
 
-    const xmlPath = path.resolve('./public/epg.xml');
+    const dataXmlPath = path.join(EPG_DIR, 'epg.xml');
+    const legacyXmlPath = path.resolve('./public/epg.xml');
+    const xmlPath = fs.existsSync(dataXmlPath) ? dataXmlPath : legacyXmlPath;
     if (!fs.existsSync(xmlPath)) {
       return res.status(404).send('EPG file not found. Please sync EPG first.');
     }
@@ -744,6 +782,7 @@ router.get('/epg.xml', (req, res) => {
     res.setHeader('Content-Type', 'application/xml; charset=utf-8');
     res.sendFile(xmlPath);
   } catch (error) {
+    if (error.message.includes('403')) return res.status(403).send(error.message);
     res.status(500).send('获取 EPG 失败: ' + error.message);
   }
 });
@@ -751,15 +790,11 @@ router.get('/epg.xml', (req, res) => {
 // 11. EPG XML.GZ /epg.xml.gz
 router.get('/epg.xml.gz', (req, res) => {
   try {
-    // Verify token
-    const settings = Object.fromEntries(query('SELECT key, value FROM settings').map(r => [r.key, r.value]));
-    const token = req.query.token;
-    const configToken = settings.exportToken || '';
-    if (configToken && token !== configToken) {
-      return res.status(403).send('403 Forbidden: Invalid export token');
-    }
+    verifyExportToken(req);
 
-    const gzPath = path.resolve('./public/epg.xml.gz');
+    const dataGzPath = path.join(EPG_DIR, 'epg.xml.gz');
+    const legacyGzPath = path.resolve('./public/epg.xml.gz');
+    const gzPath = fs.existsSync(dataGzPath) ? dataGzPath : legacyGzPath;
     if (!fs.existsSync(gzPath)) {
       return res.status(404).send('EPG Gzip file not found. Please sync EPG first.');
     }
@@ -768,6 +803,7 @@ router.get('/epg.xml.gz', (req, res) => {
     res.setHeader('Content-Disposition', 'attachment; filename="epg.xml.gz"');
     res.sendFile(gzPath);
   } catch (error) {
+    if (error.message.includes('403')) return res.status(403).send(error.message);
     res.status(500).send('获取 EPG 失败: ' + error.message);
   }
 });

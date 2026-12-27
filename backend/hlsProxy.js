@@ -3,31 +3,60 @@ import { Readable } from 'node:stream';
 import { run, queryOne } from './db.js';
 import { buildStreamHeaders } from './playlist.js';
 import { requestYangshipinUrl, YANGSHIPIN_CHANNELS } from './extractors/yangshipin.js';
+import { assertSafeProxyUrl, fetchWithTimeout } from './utils/http.js';
 
-// Cache segment mapping: segKey -> { url, headers, expires }
-const segmentCache = new Map();
-const MAX_CACHE_ITEMS = 5000;
-const SEGMENT_TTL_MS = 90_000; // 90 seconds (segments rotate quickly)
+// Server-side LRU caches so clients can never pass arbitrary URLs (SSRF fix)
+// and full eviction never drops active viewers simultaneously.
+const segmentCache = new Map(); // segKey -> { url, headers, expires }
+const variantCache = new Map(); // varKey -> { url, headers, expires }
+const MAX_SEGMENT_ITEMS = 5000;
+const MAX_VARIANT_ITEMS = 1000;
+const SEGMENT_TTL_MS = 90_000;
+const VARIANT_TTL_MS = 5 * 60_000;
 
-function cleanExpiredSegments(now = Date.now()) {
-  for (const [key, item] of segmentCache) {
-    if (now > item.expires) {
-      segmentCache.delete(key);
-    }
+function lruSet(map, key, value, maxSize) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  const now = Date.now();
+  while (map.size > maxSize) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
   }
-  if (segmentCache.size > MAX_CACHE_ITEMS) {
-    segmentCache.clear();
+  // Opportunistically trim a few expired head entries
+  let checked = 0;
+  for (const [k, v] of map) {
+    if (now > v.expires) {
+      map.delete(k);
+    } else if (++checked >= 16) {
+      break;
+    }
   }
 }
 
-function generateSegKey(url) {
+function lruGet(map, key, ttlMs) {
+  const entry = map.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expires) {
+    map.delete(key);
+    return null;
+  }
+  // Refresh LRU recency & TTL while actively streamed
+  entry.expires = Date.now() + ttlMs;
+  map.delete(key);
+  map.set(key, entry);
+  return entry;
+}
+
+function generateKey(prefix, url) {
   const hash = crypto.createHash('md5').update(url).digest('hex').slice(0, 12);
-  return `seg_${hash}`;
+  return `${prefix}_${hash}`;
 }
 
 /**
- * Handle M3U8 Playlist Request in Full Proxy Mode
- * Rewrites all segment addresses to same-origin relative URLs
+ * Handle M3U8 Playlist Request in Full Proxy Mode.
+ * Rewrites child variant playlists, EXT-X-MEDIA/KEY/MAP URIs, and segments
+ * to same-origin server-issued keys (no client-supplied URLs => zero SSRF).
  */
 export async function handleHlsProxyIndex(req, res) {
   const { sourceId } = req.params;
@@ -36,34 +65,42 @@ export async function handleHlsProxyIndex(req, res) {
     return res.status(404).json({ error: '直播源不存在' });
   }
 
-  let requestedUrl = req.query.url ? decodeURIComponent(req.query.url) : source.url;
-  const headers = buildStreamHeaders({}, source);
+  const varKey = typeof req.query.v === 'string' ? req.query.v : '';
+  let requestedUrl = source.url;
+  let headers = buildStreamHeaders({}, source);
+
+  if (varKey) {
+    const variantEntry = lruGet(variantCache, varKey, VARIANT_TTL_MS);
+    if (!variantEntry) {
+      return res.status(404).send('Variant playlist expired or not found');
+    }
+    requestedUrl = variantEntry.url;
+    headers = variantEntry.headers || headers;
+  }
 
   try {
-    let upstreamRes = await fetch(requestedUrl, {
-      signal: AbortSignal.timeout(10000),
-      headers: {
-        ...headers,
-        'Accept': '*/*'
-      }
-    });
+    requestedUrl = assertSafeProxyUrl(requestedUrl);
+  } catch (err) {
+    return res.status(403).send(`拒绝代理不安全地址: ${err.message}`);
+  }
 
-    if (!upstreamRes.ok && (source.channel_id || '').startsWith('ysp-') && !req.query.url) {
+  try {
+    let upstreamRes = await fetchWithTimeout(requestedUrl, {
+      headers: { ...headers, 'Accept': '*/*' }
+    }, 10_000);
+
+    if (!upstreamRes.ok && (source.channel_id || '').startsWith('ysp-') && !varKey) {
       const yspId = source.channel_id.replace(/^ysp-/, '');
       const ch = YANGSHIPIN_CHANNELS.find(c => c.id === yspId);
       if (ch) {
         try {
           const freshUrl = await requestYangshipinUrl(ch);
           if (freshUrl) {
-            requestedUrl = freshUrl;
+            requestedUrl = assertSafeProxyUrl(freshUrl);
             run('UPDATE sources SET url = ? WHERE id = ?', freshUrl, source.id);
-            upstreamRes = await fetch(requestedUrl, {
-              signal: AbortSignal.timeout(10000),
-              headers: {
-                ...headers,
-                'Accept': '*/*'
-              }
-            });
+            upstreamRes = await fetchWithTimeout(requestedUrl, {
+              headers: { ...headers, 'Accept': '*/*' }
+            }, 10_000);
           }
         } catch (refreshErr) {
           console.warn('[HlsProxy] Refresh YSP error:', refreshErr.message);
@@ -72,6 +109,7 @@ export async function handleHlsProxyIndex(req, res) {
     }
 
     if (!upstreamRes.ok) {
+      await upstreamRes.body?.cancel?.().catch(() => {});
       return res.status(upstreamRes.status).send(`Upstream HTTP ${upstreamRes.status}`);
     }
 
@@ -90,11 +128,20 @@ export async function handleHlsProxyIndex(req, res) {
       if (parentAuthKey && resolved.hostname.toLowerCase() === parentHost && !resolved.searchParams.has('auth_key')) {
         resolved.searchParams.set('auth_key', parentAuthKey);
       }
-      return resolved.toString();
+      return assertSafeProxyUrl(resolved.toString());
     };
 
-    const now = Date.now();
-    cleanExpiredSegments(now);
+    const registerVariant = absUrl => {
+      const key = generateKey('var', `${sourceId}:${absUrl}`);
+      lruSet(variantCache, key, { url: absUrl, headers, expires: Date.now() + VARIANT_TTL_MS }, MAX_VARIANT_ITEMS);
+      return `/stream/proxy/${sourceId}/index.m3u8?v=${key}`;
+    };
+
+    const registerSegment = absUrl => {
+      const key = generateKey('seg', `${sourceId}:${absUrl}`);
+      lruSet(segmentCache, key, { url: absUrl, headers, expires: Date.now() + SEGMENT_TTL_MS }, MAX_SEGMENT_ITEMS);
+      return `/stream/proxy/${sourceId}/segment/${key}`;
+    };
 
     const lines = playlistText.split(/\r?\n/);
     const rewrittenLines = [];
@@ -113,17 +160,19 @@ export async function handleHlsProxyIndex(req, res) {
         continue;
       }
 
-      // 同步 akiralereal/iptv：改写 #EXT-X-MEDIA（如四川卫视4K独立音轨）、#EXT-X-KEY、#EXT-X-MAP 的 URI 属性
+      // Rewrite #EXT-X-MEDIA (e.g. Sichuan 4K separate audio), #EXT-X-KEY, #EXT-X-MAP URIs
       if (line.startsWith('#EXT-X-MEDIA') || line.startsWith('#EXT-X-KEY') || line.startsWith('#EXT-X-MAP')) {
         const isPlaylistTag = line.startsWith('#EXT-X-MEDIA');
         const updatedLine = rawLine.replace(/URI="([^"]+)"/gi, (_, uri) => {
-          const absUrl = resolveAssetUrl(uri);
-          if (isPlaylistTag || /\.m3u8(\?|$)/i.test(absUrl)) {
-            return `URI="/stream/proxy/${sourceId}/index.m3u8?url=${encodeURIComponent(absUrl)}"`;
+          try {
+            const absUrl = resolveAssetUrl(uri);
+            if (isPlaylistTag || /\.m3u8(\?|$)/i.test(absUrl)) {
+              return `URI="${registerVariant(absUrl)}"`;
+            }
+            return `URI="${registerSegment(absUrl)}"`;
+          } catch {
+            return `URI="${uri}"`;
           }
-          const segKey = generateSegKey(absUrl);
-          segmentCache.set(segKey, { url: absUrl, headers, expires: now + SEGMENT_TTL_MS });
-          return `URI="/stream/proxy/${sourceId}/segment/${segKey}"`;
         });
         rewrittenLines.push(updatedLine);
         continue;
@@ -134,67 +183,55 @@ export async function handleHlsProxyIndex(req, res) {
         continue;
       }
 
-      // Handle child variant playlist (including extensionless variant playlists)
       if (isVariantNext) {
         isVariantNext = false;
-        const absoluteVariantUrl = resolveAssetUrl(line);
-        rewrittenLines.push(`/stream/proxy/${sourceId}/index.m3u8?url=${encodeURIComponent(absoluteVariantUrl)}`);
+        const absUrl = resolveAssetUrl(line);
+        rewrittenLines.push(registerVariant(absUrl));
         continue;
       }
 
-      // Handle media segment
-      const absoluteSegmentUrl = resolveAssetUrl(line);
-      const segKey = generateSegKey(absoluteSegmentUrl);
-
-      segmentCache.set(segKey, {
-        url: absoluteSegmentUrl,
-        headers,
-        expires: now + SEGMENT_TTL_MS
-      });
-
-      // Relative path to keep 100% same-origin
-      rewrittenLines.push(`/stream/proxy/${sourceId}/segment/${segKey}`);
+      const absUrl = resolveAssetUrl(line);
+      rewrittenLines.push(registerSegment(absUrl));
     }
 
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.send(rewrittenLines.join('\n'));
-
   } catch (err) {
     console.error(`[HlsProxy] Error fetching playlist for source ${sourceId}:`, err.message);
-    res.status(502).send('Error proxying HLS playlist');
+    if (!res.headersSent) {
+      res.status(502).send('Error proxying HLS playlist');
+    }
   }
 }
 
 /**
- * Handle Media Segment Request in Full Proxy Mode
- * Streams segment from upstream directly without disk writes
+ * Handle Media Segment Request in Full Proxy Mode.
  */
 export async function handleHlsProxySegment(req, res) {
   const { sourceId, segKey } = req.params;
-  const segInfo = segmentCache.get(segKey);
+  const segInfo = lruGet(segmentCache, segKey, SEGMENT_TTL_MS);
 
   if (!segInfo) {
     return res.status(404).send('Segment expired or not found');
   }
 
-  // Extend TTL while actively streaming
-  segInfo.expires = Date.now() + SEGMENT_TTL_MS;
-
   const controller = new AbortController();
-  req.on('close', () => controller.abort());
+  const onClose = () => {
+    if (!res.writableEnded) controller.abort();
+  };
+  res.once('close', onClose);
 
   try {
-    const upstreamRes = await fetch(segInfo.url, {
-      headers: {
-        ...segInfo.headers,
-        'Accept': '*/*'
-      },
+    const safeUrl = assertSafeProxyUrl(segInfo.url);
+    const upstreamRes = await fetchWithTimeout(safeUrl, {
+      headers: { ...segInfo.headers, 'Accept': '*/*' },
       signal: controller.signal
-    });
+    }, 15_000);
 
     if (!upstreamRes.ok || !upstreamRes.body) {
+      await upstreamRes.body?.cancel?.().catch(() => {});
       return res.status(upstreamRes.status).send(`Upstream HTTP ${upstreamRes.status}`);
     }
 
@@ -203,8 +240,11 @@ export async function handleHlsProxySegment(req, res) {
     res.setHeader('Cache-Control', 'public, max-age=60');
     res.setHeader('Access-Control-Allow-Origin', '*');
 
-    Readable.fromWeb(upstreamRes.body).pipe(res);
-
+    const stream = Readable.fromWeb(upstreamRes.body);
+    stream.on('error', () => {
+      if (!res.writableEnded) res.destroy();
+    });
+    stream.pipe(res);
   } catch (err) {
     if (!controller.signal.aborted) {
       console.warn(`[HlsProxy] Segment fetch failed (${sourceId}/${segKey}):`, err.message);
@@ -212,6 +252,8 @@ export async function handleHlsProxySegment(req, res) {
         res.status(502).send('Failed to fetch segment from upstream');
       }
     }
+  } finally {
+    res.removeListener('close', onClose);
   }
 }
 

@@ -4,6 +4,8 @@ import { syncMiguBundleForSubscription } from './migu.js';
 import { deduplicateSourcesByUrl } from './deduplicate.js';
 import { buildDefaultHeaders, parseM3u, parseTxt } from './playlist.js';
 import { isMiguSource } from './tester.js';
+import { fetchWithTimeout } from './utils/http.js';
+import { bumpPlaylistVersion } from './utils/cache.js';
 
 export const syncStatus = {
   running: false,
@@ -32,11 +34,11 @@ export async function syncSubscription(subId, options = {}) {
       return { ...result, deduplicated };
     }
 
-    // 1. Fetch content
+    // 1. Fetch content with timeout
     const ua = sub.user_agent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)';
-    const response = await fetch(sub.url, {
+    const response = await fetchWithTimeout(sub.url, {
       headers: { 'User-Agent': ua }
-    });
+    }, 25_000);
 
     if (!response.ok) {
       throw new Error(`HTTP Error ${response.status}`);
@@ -163,6 +165,7 @@ export async function syncSubscription(subId, options = {}) {
 
     run(`UPDATE subscriptions SET status = 'success', last_fetched_at = ${BEIJING_NOW_SQL} WHERE id = ?`, sub.id);
     const deduplicated = deduplicateAfter ? deduplicateSourcesByUrl() : null;
+    bumpPlaylistVersion();
     console.log(`Subscription ${sub.name} sync successful. Total sources: ${filteredItems.length}, deduplicated: ${deduplicated?.deleted || 0}`);
     return {
       total: filteredItems.length,
@@ -188,14 +191,21 @@ export async function syncAllSubscriptions() {
 
   try {
     const subs = query('SELECT id FROM subscriptions WHERE auto_update = 1');
-    for (const sub of subs) {
-      try {
-        await syncSubscription(sub.id, { deduplicateAfter: false });
-      } catch (err) {
-        // Continue with other subscriptions even if one fails
+    const concurrency = 3;
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(concurrency, subs.length) }, async () => {
+      while (cursor < subs.length) {
+        const sub = subs[cursor++];
+        try {
+          await syncSubscription(sub.id, { deduplicateAfter: false });
+        } catch {
+          // Continue with other subscriptions even if one fails
+        }
       }
-    }
+    });
+    await Promise.all(workers);
     const deduplicated = deduplicateSourcesByUrl();
+    bumpPlaylistVersion();
     syncStatus.message = `订阅源同步完成！已全量去重，清理 ${deduplicated.deleted} 个重复 URL。`;
   } catch (err) {
     syncStatus.message = '订阅同步失败: ' + err.message;

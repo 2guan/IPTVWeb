@@ -1,6 +1,5 @@
 import jwt from 'jsonwebtoken';
-
-const JWT_SECRET = process.env.JWT_SECRET || 'iptv-admin-secret-2026';
+import { JWT_SECRET } from './config.js';
 
 /**
  * Middleware to authenticate JWT tokens

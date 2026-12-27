@@ -2,6 +2,7 @@ import express from 'express';
 import { run, query } from '../db.js';
 import { authenticateToken } from '../middleware.js';
 import { syncEpg, epgSyncStatus } from '../epg.js';
+import { bumpPlaylistVersion } from '../utils/cache.js';
 
 const router = express.Router();
 
@@ -24,6 +25,7 @@ router.post('/', authenticateToken, (req, res) => {
 
   try {
     run('INSERT INTO epg_sources (name, url) VALUES (?, ?)', name, url);
+    bumpPlaylistVersion();
     res.status(201).json({ message: '创建 EPG 订阅成功' });
   } catch (error) {
     res.status(500).json({ error: '创建 EPG 订阅失败: ' + error.message });
@@ -40,6 +42,7 @@ router.put('/:id', authenticateToken, (req, res) => {
 
   try {
     run('UPDATE epg_sources SET name = ?, url = ? WHERE id = ?', name, url, id);
+    bumpPlaylistVersion();
     res.json({ message: '更新 EPG 订阅成功' });
   } catch (error) {
     res.status(500).json({ error: '更新 EPG 订阅失败: ' + error.message });
@@ -51,6 +54,7 @@ router.delete('/:id', authenticateToken, (req, res) => {
   const { id } = req.params;
   try {
     run('DELETE FROM epg_sources WHERE id = ?', id);
+    bumpPlaylistVersion();
     res.json({ message: '删除 EPG 订阅成功' });
   } catch (error) {
     res.status(500).json({ error: '删除 EPG 订阅失败: ' + error.message });

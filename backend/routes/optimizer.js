@@ -2,13 +2,23 @@ import express from 'express';
 import { run, query, queryOne } from '../db.js';
 import { authenticateToken } from '../middleware.js';
 import { runLlmOptimization, optimizerStatus } from '../optimizer.js';
+import { bumpPlaylistVersion } from '../utils/cache.js';
+import {
+  listOptimizeRules,
+  upsertOptimizeRule,
+  updateOptimizeRule,
+  deleteOptimizeRule,
+  bulkDeleteOptimizeRules,
+  batchImportRules,
+  bootstrapRulesFromOptimized
+} from '../optimizeRules.js';
 
 const router = express.Router();
 
 // 1. Get list of optimized sources with pagination, search, and filtering
 router.get('/', authenticateToken, (req, res) => {
-  const page = parseInt(req.query.page) || 1;
-  const pageSize = parseInt(req.query.pageSize) || 10;
+  const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+  const pageSize = Math.min(Math.max(parseInt(req.query.pageSize, 10) || 10, 1), 200);
   const offset = (page - 1) * pageSize;
 
   const { name, category, ipvType, origin, status, isp, region, subscriptionId, frozen } = req.query;
@@ -70,8 +80,9 @@ router.get('/', authenticateToken, (req, res) => {
   const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
 
   // Validate sort columns to prevent SQL injection
-  const allowedSortCols = ['id', 'name', 'category', 'delay', 'speed', 'created_at', 'status'];
+  const allowedSortCols = ['id', 'name', 'category', 'delay', 'speed', 'created_at', 'last_tested_at', 'status'];
   const sortCol = allowedSortCols.includes(sortBy) ? sortBy : 'id';
+  const orderExpr = sortCol === 'last_tested_at' ? `src.last_tested_at ${sortOrder}` : `s.${sortCol} ${sortOrder}`;
 
   try {
     // Get total count
@@ -91,7 +102,7 @@ router.get('/', authenticateToken, (req, res) => {
       LEFT JOIN subscriptions sub ON s.subscription_id = sub.id
       LEFT JOIN sources src ON s.original_source_id = src.id
       ${whereSql} 
-      ORDER BY s.${sortCol} ${sortOrder} 
+      ORDER BY ${orderExpr} 
       LIMIT ? OFFSET ?
     `;
     const items = query(itemsQuery, ...params, pageSize, offset);
@@ -114,25 +125,98 @@ router.get('/', authenticateToken, (req, res) => {
   }
 });
 
-// 2. Trigger LLM Optimization
+// 2. Trigger Optimization (supports mode: 'rules_only' | 'rules_then_llm' | 'llm_only')
 router.post('/run', authenticateToken, (req, res) => {
   if (optimizerStatus.running) {
-    return res.status(409).json({ error: '大模型优化任务已经在后台运行中，请等待其完成' });
+    return res.status(409).json({ error: '优化任务已经在后台运行中，请等待其完成' });
   }
-  runLlmOptimization().catch(err => {
-    console.error('Background LLM optimization error:', err);
+  const mode = req.body?.mode || 'rules_then_llm';
+  runLlmOptimization({ mode }).catch(err => {
+    console.error('Background optimization error:', err);
   });
-  res.json({ message: '全量优化任务已在后台启动，旧优化结果会在新结果写入时按源替换' });
+  res.json({ message: mode === 'rules_only' ? '纯规则优化任务已在后台启动（0 Token 消耗）' : '优化任务已在后台启动（规则优先，未命中再调用大模型）' });
 });
 
 router.post('/run-incremental', authenticateToken, (req, res) => {
   if (optimizerStatus.running) {
-    return res.status(409).json({ error: '大模型优化任务已经在后台运行中，请等待其完成' });
+    return res.status(409).json({ error: '优化任务已经在后台运行中，请等待其完成' });
   }
-  runLlmOptimization({ incremental: true }).catch(err => {
-    console.error('Background incremental LLM optimization error:', err);
+  const mode = req.body?.mode || 'rules_then_llm';
+  runLlmOptimization({ incremental: true, mode }).catch(err => {
+    console.error('Background incremental optimization error:', err);
   });
-  res.json({ message: '增量优化任务已在后台启动' });
+  res.json({ message: mode === 'rules_only' ? '纯规则增量优化已在后台启动（0 Token 消耗）' : '增量优化任务已在后台启动（规则优先）' });
+});
+
+// === Optimization Rules CRUD ===
+router.get('/rules', authenticateToken, (req, res) => {
+  try {
+    const result = listOptimizeRules({
+      ruleType: req.query.ruleType,
+      search: req.query.search,
+      enabled: req.query.enabled,
+      page: req.query.page,
+      pageSize: req.query.pageSize
+    });
+    res.json(result);
+  } catch (error) {
+    res.status(500).json({ error: '获取优化规则失败: ' + error.message });
+  }
+});
+
+router.post('/rules', authenticateToken, (req, res) => {
+  try {
+    const rule = upsertOptimizeRule(req.body || {});
+    res.status(201).json({ message: '规则已保存', rule });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+router.put('/rules/:id', authenticateToken, (req, res) => {
+  try {
+    const rule = updateOptimizeRule(req.params.id, req.body || {});
+    res.json({ message: '规则已更新', rule });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+router.delete('/rules/:id', authenticateToken, (req, res) => {
+  try {
+    deleteOptimizeRule(req.params.id);
+    res.json({ message: '规则已删除' });
+  } catch (error) {
+    res.status(500).json({ error: '删除规则失败: ' + error.message });
+  }
+});
+
+router.post('/rules/bulk-delete', authenticateToken, (req, res) => {
+  try {
+    const result = bulkDeleteOptimizeRules(req.body?.ids || []);
+    res.json({ message: `已删除 ${result.deleted} 条规则`, ...result });
+  } catch (error) {
+    res.status(500).json({ error: '批量删除规则失败: ' + error.message });
+  }
+});
+
+router.post('/rules/import-batch', authenticateToken, (req, res) => {
+  try {
+    const { ruleType, text } = req.body || {};
+    const result = batchImportRules(ruleType, text);
+    res.json({ message: `成功导入 ${result.imported} 条规则`, ...result });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+router.post('/rules/bootstrap', authenticateToken, (req, res) => {
+  try {
+    const result = bootstrapRulesFromOptimized();
+    res.json({ message: `已从现有优化结果沉淀 ${result.saved} 条映射规则`, ...result });
+  } catch (error) {
+    res.status(500).json({ error: '沉淀规则失败: ' + error.message });
+  }
 });
 
 // 3. Get LLM Optimization Status
@@ -152,7 +236,7 @@ router.post('/stop', authenticateToken, (req, res) => {
 
 router.put('/:id', authenticateToken, (req, res) => {
   const { id } = req.params;
-  const { category } = req.body;
+  const { category, name, saveRule } = req.body;
   const normalizedCategory = Array.isArray(category) ? category[0] : category;
 
   if (!normalizedCategory) {
@@ -160,20 +244,43 @@ router.put('/:id', authenticateToken, (req, res) => {
   }
 
   try {
-    const result = run(`
+    const existing = queryOne('SELECT id, name, category, original_source_id FROM optimized_sources WHERE id = ?', id);
+    if (!existing) {
+      return res.status(404).json({ error: '优化直播源不存在' });
+    }
+    const nextName = String(name || existing.name || '').trim();
+    run(`
       UPDATE optimized_sources
-      SET category = ?
+      SET name = ?, category = ?
       WHERE id = ?
     `,
+      nextName,
       normalizedCategory,
       id
     );
 
-    if (result.changes === 0) {
-      return res.status(404).json({ error: '优化直播源不存在' });
+    if (saveRule) {
+      const orig = existing.original_source_id
+        ? queryOne('SELECT name FROM sources WHERE id = ?', existing.original_source_id)
+        : null;
+      const pattern = String(orig?.name || existing.name || '').trim();
+      if (pattern) {
+        upsertOptimizeRule({
+          rule_type: 'name_map',
+          pattern,
+          match_mode: 'exact',
+          target_name: nextName,
+          target_category: normalizedCategory,
+          priority: 100,
+          enabled: 1,
+          origin: 'user',
+          note: '人工编辑自动沉淀'
+        });
+      }
     }
 
-    res.json({ message: '优化直播源分组修改成功' });
+    bumpPlaylistVersion();
+    res.json({ message: saveRule ? '优化直播源修改成功，并已沉淀为规则' : '优化直播源分组修改成功' });
   } catch (error) {
     res.status(500).json({ error: '修改优化直播源失败: ' + error.message });
   }
@@ -187,6 +294,7 @@ router.delete('/channel', authenticateToken, (req, res) => {
   }
   try {
     run("DELETE FROM optimized_sources WHERE name = ?", name);
+    bumpPlaylistVersion();
     res.json({ message: `成功删除频道 [${name}] 的所有优化线路` });
   } catch (error) {
     res.status(500).json({ error: '删除优化线路失败: ' + error.message });
@@ -202,6 +310,7 @@ router.delete('/', authenticateToken, (req, res) => {
   try {
     const placeholders = ids.map(() => '?').join(',');
     run(`DELETE FROM optimized_sources WHERE id IN (${placeholders})`, ...ids);
+    bumpPlaylistVersion();
     res.json({ message: `成功删除 ${ids.length} 个优化直播源` });
   } catch (error) {
     res.status(500).json({ error: '删除优化直播源失败: ' + error.message });
@@ -212,6 +321,7 @@ router.delete('/', authenticateToken, (req, res) => {
 router.post('/clear', authenticateToken, (req, res) => {
   try {
     run("DELETE FROM optimized_sources");
+    bumpPlaylistVersion();
     res.json({ message: '已清空所有优化的直播源' });
   } catch (error) {
     res.status(500).json({ error: '清空优化直播源失败: ' + error.message });

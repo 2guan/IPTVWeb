@@ -1,14 +1,35 @@
 import { useState, useEffect, useRef } from 'react';
-import { Card, Row, Col, Statistic, Button, Progress, Tag, Badge, Space, Typography, message, Spin, Popconfirm } from 'antd';
+import { Card, Row, Col, Statistic, Button, Progress, Tag, Badge, Space, Typography, message, Spin, Popconfirm, Alert } from 'antd';
 import { 
   PlayCircleOutlined, SyncOutlined, DeleteOutlined, 
   CheckCircleOutlined, CloseCircleOutlined,
   CompassOutlined, LoadingOutlined, FileTextOutlined,
-  ThunderboltOutlined
+  ThunderboltOutlined, SafetyCertificateOutlined
 } from '@ant-design/icons';
 import api from '../utils/api';
 
 const { Title, Text } = Typography;
+
+function getHealthTag(status: string) {
+  switch (status) {
+    case 'ok':
+      return <Tag color="success">正常</Tag>;
+    case 'expiring':
+      return <Tag color="warning">即将过期</Tag>;
+    case 'warning':
+      return <Tag color="warning">注意</Tag>;
+    case 'invalid':
+      return <Tag color="error">已失效</Tag>;
+    case 'error':
+      return <Tag color="orange">检测异常</Tag>;
+    case 'guest':
+      return <Tag color="processing">游客模式</Tag>;
+    case 'unconfigured':
+      return <Tag color="default">未配置</Tag>;
+    default:
+      return <Tag color="default">未检测</Tag>;
+  }
+}
 
 function getSourceStatsTagColor(category: string) {
   if (category === '咪咕') return 'magenta';
@@ -22,8 +43,37 @@ export default function Dashboard() {
   const [syncState, setSyncState] = useState<any>({ running: false });
   const [epgState, setEpgState] = useState<any>({ running: false });
   const [optState, setOptState] = useState<any>({ running: false });
+  const [credHealth, setCredHealth] = useState<any>(null);
+  const [credChecking, setCredChecking] = useState(false);
   const [loading, setLoading] = useState(true);
   const timerRef = useRef<any>(null);
+  const isAnyTaskRunning = Boolean(testState.running || syncState.running || epgState.running || optState.running);
+
+  const fetchCredentialHealth = async () => {
+    try {
+      const res = await api.get('/api/settings/credential-health');
+      setCredHealth(res.data);
+    } catch (error) {
+      console.error('Fetch credential health error:', error);
+    }
+  };
+
+  const triggerCredentialCheck = async () => {
+    setCredChecking(true);
+    try {
+      const res = await api.post('/api/settings/credential-health/check');
+      setCredHealth(res.data);
+      if (res.data?.hasIssue) {
+        message.warning('检测完成：发现有凭据即将过期或已失效，请及时更新');
+      } else {
+        message.success('凭据健康检查完成');
+      }
+    } catch (err: any) {
+      message.error(err.response?.data?.error || '凭据检测失败');
+    } finally {
+      setCredChecking(false);
+    }
+  };
 
   const fetchStats = async () => {
     try {
@@ -54,21 +104,40 @@ export default function Dashboard() {
   useEffect(() => {
     const init = async () => {
       setLoading(true);
-      await Promise.all([fetchStats(), fetchTaskStatus()]);
+      await Promise.all([fetchStats(), fetchTaskStatus(), fetchCredentialHealth()]);
       setLoading(false);
     };
     init();
+  }, []);
 
-    // Poll task progress every 2 seconds
-    timerRef.current = setInterval(() => {
-      fetchStats();
-      fetchTaskStatus();
-    }, 2000);
+  // Smart polling: 2s when any task runs, 30s when idle, paused when tab is hidden
+  useEffect(() => {
+    const schedule = () => {
+      if (timerRef.current) clearInterval(timerRef.current);
+      if (document.hidden) return;
+      const intervalMs = isAnyTaskRunning ? 2000 : 30000;
+      timerRef.current = setInterval(() => {
+        if (document.hidden) return;
+        fetchStats();
+        fetchTaskStatus();
+      }, intervalMs);
+    };
 
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        fetchStats();
+        fetchTaskStatus();
+      }
+      schedule();
+    };
+
+    schedule();
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, []);
+  }, [isAnyTaskRunning]);
 
   const triggerTest = async (onlyUntested = false) => {
     try {
@@ -148,7 +217,12 @@ export default function Dashboard() {
       {/* Stats Cards */}
       <Row gutter={[16, 16]}>
         <Col xs={12} sm={12} md={6}>
-          <Card variant="borderless" className="glass-card stats-card">
+          <Card
+            variant="borderless"
+            className="glass-card stats-card"
+            style={{ cursor: 'pointer' }}
+            onClick={() => { window.location.hash = '#/sources'; }}
+          >
             <Statistic 
               title="直播源总数" 
               value={stats?.totalSources || 0} 
@@ -158,7 +232,12 @@ export default function Dashboard() {
           </Card>
         </Col>
         <Col xs={12} sm={12} md={6}>
-          <Card variant="borderless" className="glass-card stats-card">
+          <Card
+            variant="borderless"
+            className="glass-card stats-card"
+            style={{ cursor: 'pointer' }}
+            onClick={() => { window.location.hash = '#/sources?status=active'; }}
+          >
             <Statistic 
               title="在线有效源" 
               value={stats?.activeSources || 0} 
@@ -168,7 +247,12 @@ export default function Dashboard() {
           </Card>
         </Col>
         <Col xs={12} sm={12} md={6}>
-          <Card variant="borderless" className="glass-card stats-card">
+          <Card
+            variant="borderless"
+            className="glass-card stats-card"
+            style={{ cursor: 'pointer' }}
+            onClick={() => { window.location.hash = '#/subscriptions'; }}
+          >
             <Statistic 
               title="订阅源总数" 
               value={stats?.totalSubscriptions || 0} 
@@ -178,7 +262,12 @@ export default function Dashboard() {
           </Card>
         </Col>
         <Col xs={12} sm={12} md={6}>
-          <Card variant="borderless" className="glass-card stats-card">
+          <Card
+            variant="borderless"
+            className="glass-card stats-card"
+            style={{ cursor: 'pointer' }}
+            onClick={() => { window.location.hash = '#/sources?isFrozen=true'; }}
+          >
             <Statistic 
               title="冷冻冷却源" 
               value={stats?.frozenSources || 0} 
@@ -257,6 +346,96 @@ export default function Dashboard() {
           </Row>
         </Card>
       )}
+
+      {/* Credential Health Card */}
+      <Card
+        variant="borderless"
+        className="glass-card"
+        title={
+          <Space>
+            <SafetyCertificateOutlined style={{ color: credHealth?.hasIssue ? '#ff4d4f' : '#52c41a' }} />
+            <span>凭据健康状态</span>
+            {credHealth?.checkedAt && (
+              <Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
+                上次检测：{new Date(credHealth.checkedAt).toLocaleString('zh-CN', { hour12: false })}（每日 08:30 自动检查）
+              </Text>
+            )}
+          </Space>
+        }
+        extra={
+          <Button
+            size="small"
+            icon={<SyncOutlined spin={credChecking || credHealth?.running} />}
+            loading={credChecking || credHealth?.running}
+            onClick={triggerCredentialCheck}
+          >
+            立即检测
+          </Button>
+        }
+      >
+        {credHealth?.hasIssue && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="检测到有平台凭据已失效或即将过期"
+            description="请前往「订阅管理」（咪咕）或「系统设置 → 凭据配置」（凤凰秀 / 央视频）更新对应凭据。"
+          />
+        )}
+        <Row gutter={[12, 12]}>
+          {['migu', 'fengshows', 'yangshipin'].map((key) => {
+            const item = credHealth?.platforms?.[key] || { key, name: key === 'migu' ? '咪咕视频' : key === 'fengshows' ? '凤凰秀' : '央视频', status: 'unknown', summary: '尚未检测' };
+            const targetHash = key === 'migu' ? '#/subscriptions' : '#/settings';
+            return (
+              <Col xs={24} md={8} key={key}>
+                <div
+                  role="button"
+                  tabIndex={0}
+                  className="cred-health-card"
+                  onClick={() => { window.location.hash = targetHash; }}
+                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') window.location.hash = targetHash; }}
+                  title={`点击前往${key === 'migu' ? '订阅管理' : '系统设置'}配置`}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                    <Text strong>{item.name}</Text>
+                    {getHealthTag(item.status)}
+                  </div>
+                  <Text type="secondary" style={{ fontSize: 12 }}>{item.summary}</Text>
+                  <div style={{ marginTop: 4 }}>
+                    <Text type="secondary" style={{ fontSize: 11, opacity: 0.75 }}>
+                      点击前往{key === 'migu' ? '订阅管理' : '系统设置'} →
+                    </Text>
+                  </div>
+                </div>
+              </Col>
+            );
+          })}
+        </Row>
+      </Card>
+
+      {/* Protocol Distribution */}
+      {Array.isArray(stats?.protocols) && stats.protocols.length > 0 && (() => {
+        const ipv4 = stats.protocols.find((p: any) => String(p.ipv_type).toLowerCase() === 'ipv4')?.count || 0;
+        const ipv6 = stats.protocols.find((p: any) => String(p.ipv_type).toLowerCase() === 'ipv6')?.count || 0;
+        const totalProto = Math.max(stats.totalSources || ipv4 + ipv6, 1);
+        const other = Math.max((stats.totalSources || 0) - ipv4 - ipv6, 0);
+        const v4Pct = Math.round((ipv4 / totalProto) * 100);
+        const v6Pct = Math.round((ipv6 / totalProto) * 100);
+        return (
+          <Card variant="borderless" className="glass-card" size="small" title="协议分布 (IPv4 / IPv6)">
+            <div style={{ display: 'flex', height: 10, borderRadius: 6, overflow: 'hidden', background: 'var(--bg-surface-subtle)', border: '1px solid var(--border-color)', marginBottom: 10 }}>
+              {ipv4 > 0 && <div style={{ width: `${(ipv4 / totalProto) * 100}%`, background: '#2563eb' }} title={`IPv4: ${ipv4}`} />}
+              {ipv6 > 0 && <div style={{ width: `${(ipv6 / totalProto) * 100}%`, background: '#7c3aed' }} title={`IPv6: ${ipv6}`} />}
+              {other > 0 && <div style={{ width: `${(other / totalProto) * 100}%`, background: 'var(--text-tertiary)' }} title={`其他/未知: ${other}`} />}
+            </div>
+            <Space wrap size="large">
+              <Space size={6}><Badge color="#2563eb" /><Text>IPv4: <strong>{ipv4}</strong> ({v4Pct}%)</Text></Space>
+              <Space size={6}><Badge color="#7c3aed" /><Text>IPv6: <strong>{ipv6}</strong> ({v6Pct}%)</Text></Space>
+              {other > 0 && <Space size={6}><Badge color="var(--text-tertiary)" /><Text>未知: <strong>{other}</strong></Text></Space>}
+            </Space>
+          </Card>
+        );
+      })()}
 
       {/* Quick Actions & Details */}
       <Row gutter={[16, 16]}>

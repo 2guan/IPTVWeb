@@ -1,9 +1,11 @@
 import axios from 'axios';
+import { message } from 'antd';
 
 export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || (import.meta.env.DEV ? 'http://localhost:4010' : '');
 
 const api = axios.create({
-  baseURL: API_BASE_URL
+  baseURL: API_BASE_URL,
+  timeout: 30_000
 });
 
 // Request interceptor to attach JWT token
@@ -15,27 +17,31 @@ api.interceptors.request.use(
     }
     return config;
   },
-  (error) => {
-    return Promise.reject(error);
-  }
+  (error) => Promise.reject(error)
 );
 
-// Response interceptor to handle auth errors
+// Response interceptor: 401 -> re-login; 403 -> stay on page and notify permission denied
 api.interceptors.response.use(
-  (response) => {
-    return response;
-  },
+  (response) => response,
   (error) => {
-    if (error.response) {
-      const status = error.response.status;
-      if (status === 401 || status === 403) {
-        // Clear token and redirect to login
-        localStorage.removeItem('iptv_token');
-        localStorage.removeItem('iptv_user');
-        if (window.location.pathname !== '/login') {
-          window.location.href = '/login';
-        }
+    // Ignore aborted requests triggered by AbortController
+    if (axios.isCancel(error) || error?.code === 'ERR_CANCELED') {
+      return Promise.reject(error);
+    }
+
+    const status = error.response?.status;
+    if (status === 401) {
+      localStorage.removeItem('iptv_token');
+      localStorage.removeItem('iptv_user');
+      if (window.location.hash !== '#/login') {
+        window.location.hash = '#/login';
       }
+    } else if (status === 403) {
+      const serverMsg = error.response?.data?.error;
+      message.warning({
+        content: serverMsg || '当前账号权限不足，无法执行此操作',
+        key: 'http-403-warning'
+      });
     }
     return Promise.reject(error);
   }

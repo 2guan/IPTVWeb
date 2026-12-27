@@ -14,6 +14,7 @@ export function exportBackup() {
   const subscriptions = query('SELECT * FROM subscriptions');
   const epgSources = query('SELECT * FROM epg_sources');
   const manualSources = query("SELECT name, url, category, origin, channel_id, tvg_logo, request_headers, catchup, ipv_type FROM sources WHERE origin = 'manual'");
+  const optimizeRules = query('SELECT rule_type, match_pattern, target_name, target_category, priority, enabled, source FROM channel_optimize_rules');
 
   return {
     format: BACKUP_FORMAT,
@@ -23,7 +24,8 @@ export function exportBackup() {
       settings,
       subscriptions,
       epg_sources: epgSources,
-      manual_sources: manualSources
+      manual_sources: manualSources,
+      optimize_rules: optimizeRules
     }
   };
 }
@@ -128,6 +130,28 @@ export function importBackup(backupJson, options = {}) {
             m.request_headers || '',
             m.catchup || '',
             m.ipv_type || 'ipv4'
+          );
+        }
+      }
+    }
+
+    // Restore optimize rules if any
+    if (Array.isArray(data.optimize_rules) && data.optimize_rules.length > 0) {
+      const insertRule = db.prepare(`
+        INSERT OR REPLACE INTO channel_optimize_rules
+        (rule_type, match_pattern, target_name, target_category, priority, enabled, source, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+      `);
+      for (const r of data.optimize_rules) {
+        if (r.rule_type && r.match_pattern) {
+          insertRule.run(
+            r.rule_type,
+            r.match_pattern,
+            r.target_name || '',
+            r.target_category || '',
+            r.priority ?? 100,
+            r.enabled ?? 1,
+            r.source || 'manual'
           );
         }
       }

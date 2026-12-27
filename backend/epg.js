@@ -1,10 +1,17 @@
 import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
+import { promisify } from 'node:util';
 import { XMLParser } from 'fast-xml-parser';
 import db, { run, query, queryOne } from './db.js';
 import { BEIJING_NOW_SQL } from './time.js';
 import { collectMiguEpgProgrammes } from './migu.js';
+import { EPG_DIR } from './config.js';
+import { fetchWithTimeout } from './utils/http.js';
+
+const gzipAsync = promisify(zlib.gzip);
+const gunzipAsync = promisify(zlib.gunzip);
+const MAX_EPG_BYTES = 50 * 1024 * 1024; // 50 MB hard cap
 
 // Helper to escape XML special characters
 function escapeXml(unsafe) {
@@ -44,29 +51,34 @@ export const epgSyncStatus = {
  * Fetch and decompress EPG XML
  */
 async function fetchEpgXml(url, userAgent = 'IPTV-Admin') {
-  const response = await fetch(url, {
+  const response = await fetchWithTimeout(url, {
     headers: { 'User-Agent': userAgent }
-  });
+  }, 30_000);
 
   if (!response.ok) {
     throw new Error(`HTTP error ${response.status}`);
   }
 
-  const isGzip = url.split('?')[0].endsWith('.gz') || 
+  const contentLength = Number(response.headers.get('content-length') || 0);
+  if (contentLength > MAX_EPG_BYTES) {
+    await response.body?.cancel?.().catch(() => {});
+    throw new Error(`EPG 响应体积超过上限 (${Math.round(MAX_EPG_BYTES / 1024 / 1024)}MB)`);
+  }
+
+  const isGzip = url.split('?')[0].endsWith('.gz') ||
                  response.headers.get('content-type') === 'application/x-gzip' ||
                  response.headers.get('content-type') === 'application/gzip';
 
-  const buffer = await response.arrayBuffer();
-  let xmlText = '';
-
-  if (isGzip) {
-    const decompressed = zlib.gunzipSync(Buffer.from(buffer));
-    xmlText = decompressed.toString('utf-8');
-  } else {
-    xmlText = Buffer.from(buffer).toString('utf-8');
+  const buffer = Buffer.from(await response.arrayBuffer());
+  if (buffer.length > MAX_EPG_BYTES) {
+    throw new Error(`EPG 下载体积超过上限`);
   }
 
-  return xmlText;
+  if (isGzip) {
+    const decompressed = await gunzipAsync(buffer, { maxOutputLength: MAX_EPG_BYTES * 3 });
+    return decompressed.toString('utf-8');
+  }
+  return buffer.toString('utf-8');
 }
 
 /**
@@ -103,21 +115,26 @@ export async function syncEpg() {
       }
     }
 
-    // Get all distinct channel names in our database
+    // Build O(1) lookup map from normalized channel name / alias -> original local channel name
     const localChannels = query('SELECT DISTINCT name FROM sources').map(s => s.name);
-    const localChannelsNormalized = localChannels.map(name => ({
-      original: name,
-      normalized: normalizeName(name),
-      aliases: aliasMap.get(normalizeName(name)) || []
-    }));
+    const localLookup = new Map();
+    for (const name of localChannels) {
+      const norm = normalizeName(name);
+      if (norm && !localLookup.has(norm)) {
+        localLookup.set(norm, name);
+      }
+      const aliases = aliasMap.get(norm) || [];
+      for (const aliasNorm of aliases) {
+        if (aliasNorm && !localLookup.has(aliasNorm)) {
+          localLookup.set(aliasNorm, name);
+        }
+      }
+    }
 
     const parser = new XMLParser({
       ignoreAttributes: false,
       attributeNamePrefix: '@_',
-      processEntities: {
-        maxEntityCount: 999999,
-        maxTotalExpansions: 999999
-      }
+      processEntities: false // Prevent XML entity expansion (Billion Laughs) DoS
     });
 
     const mergedChannels = new Map(); // normalized_name -> { id, displayNames }
@@ -161,16 +178,13 @@ export async function syncEpg() {
             ? ec['display-name'] 
             : [ec['display-name']].filter(Boolean);
 
-          // Try to match one of the display names with our local channels
+          // O(1) lookup against normalized channel names and aliases
           let matchedName = null;
           for (const dn of displayNames) {
-            const dnText = getXmlText(dn);
-            const dnNorm = normalizeName(dnText);
-            const match = localChannelsNormalized.find(lc => 
-              lc.normalized === dnNorm || lc.aliases.includes(dnNorm)
-            );
-            if (match) {
-              matchedName = match.original;
+            const dnNorm = normalizeName(getXmlText(dn));
+            const found = localLookup.get(dnNorm);
+            if (found) {
+              matchedName = found;
               break;
             }
           }
@@ -239,18 +253,17 @@ export async function syncEpg() {
     }
     xmlContent += '</tv>\n';
 
-    // Ensure output directories exist
-    const publicDir = './public';
-    if (!fs.existsSync(publicDir)) {
-      fs.mkdirSync(publicDir, { recursive: true });
+    // Persist merged EPG inside ./data/epg so Docker container rebuilds never lose it
+    if (!fs.existsSync(EPG_DIR)) {
+      fs.mkdirSync(EPG_DIR, { recursive: true });
     }
 
-    const xmlPath = path.join(publicDir, 'epg.xml');
-    const gzPath = path.join(publicDir, 'epg.xml.gz');
+    const xmlPath = path.join(EPG_DIR, 'epg.xml');
+    const gzPath = path.join(EPG_DIR, 'epg.xml.gz');
 
-    fs.writeFileSync(xmlPath, xmlContent);
-    const gzBuffer = zlib.gzipSync(Buffer.from(xmlContent));
-    fs.writeFileSync(gzPath, gzBuffer);
+    await fs.promises.writeFile(xmlPath, xmlContent, 'utf-8');
+    const gzBuffer = await gzipAsync(Buffer.from(xmlContent, 'utf-8'));
+    await fs.promises.writeFile(gzPath, gzBuffer);
 
     console.log(`EPG merged successfully. Generated epg.xml (${(xmlContent.length/1024/1024).toFixed(2)} MB) and epg.xml.gz`);
     epgSyncStatus.message = 'EPG 同步成功！';

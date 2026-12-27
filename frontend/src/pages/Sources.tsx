@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { 
   Table, Tag, Button, Input, Select, Space, Card, Drawer, Form, 
-  Modal, Upload, Typography, message, Popconfirm, Tooltip, Row, Col, Badge, Switch, Pagination
+  Modal, Upload, Typography, message, Popconfirm, Tooltip, Row, Col, Badge, Switch, Pagination, Segmented
 } from 'antd';
 import { 
   SearchOutlined, PlusOutlined, ImportOutlined, DeleteOutlined, 
@@ -9,61 +10,60 @@ import {
   ThunderboltOutlined, EyeOutlined, VideoCameraOutlined, StopOutlined, LinkOutlined
 } from '@ant-design/icons';
 import api from '../utils/api';
+import { copyText } from '../utils/clipboard';
+import { getSourceLabel } from '../utils/sourceMeta';
 import { formatBeijingTime, isFutureBeijingTime } from '../utils/time';
 import VideoPreviewModal from '../components/VideoPreviewModal';
+import ChannelGroupsView from '../components/ChannelGroupsView';
 
 const { Title, Text } = Typography;
 const { TextArea } = Input;
 const { Dragger } = Upload;
 
-function getSourceLabel(record: any) {
-  if (record.subscription_name) {
-    return {
-      text: record.subscription_name,
-      color: record.origin === 'migu' ? 'magenta' : 'purple'
-    };
-  }
-  if (record.origin === 'migu') {
-    return { text: '咪咕', color: 'magenta' };
-  }
-  if (record.origin === 'extractor') {
-    return { text: '官方直采', color: 'cyan' };
-  }
-  return { text: '手动导入', color: 'orange' };
-}
-
 export default function Sources() {
+  const [searchParams, setSearchParams] = useSearchParams();
   // Data and Loading
   const [data, setData] = useState<any[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [filters, setFilters] = useState<any>({ categories: [], isps: [], regions: [], subscriptions: [] });
 
-  // Pagination & Filters State
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(10);
-  const [searchName, setSearchName] = useState('');
-  const [filterCategory, setFilterCategory] = useState<string | undefined>(undefined);
-  const [filterStatus, setFilterStatus] = useState<string | undefined>(undefined);
-  const [filterIpv, setFilterIpv] = useState<string | undefined>(undefined);
-  const [filterOrigin, setFilterOrigin] = useState<string | undefined>(undefined);
-  const [filterIsp, setFilterIsp] = useState<string | undefined>(undefined);
-  const [filterRegion, setFilterRegion] = useState('');
-  const [filterFrozen, setFilterFrozen] = useState<string | undefined>(undefined);
-  const [filterSubscription, setFilterSubscription] = useState<string | undefined>(undefined);
+  // Pagination, Sorting & Filters State (initialized from URL query)
+  const [page, setPage] = useState(() => Math.max(parseInt(searchParams.get('page') || '1', 10) || 1, 1));
+  const [pageSize, setPageSize] = useState(() => Math.min(Math.max(parseInt(searchParams.get('pageSize') || '10', 10) || 10, 1), 200));
+  const [searchName, setSearchName] = useState(() => searchParams.get('name') || '');
+  const [filterCategory, setFilterCategory] = useState<string | undefined>(() => searchParams.get('category') || undefined);
+  const [filterStatus, setFilterStatus] = useState<string | undefined>(() => searchParams.get('status') || undefined);
+  const [filterIpv, setFilterIpv] = useState<string | undefined>(() => searchParams.get('ipvType') || undefined);
+  const [filterOrigin, setFilterOrigin] = useState<string | undefined>(() => searchParams.get('origin') || undefined);
+  const [filterIsp, setFilterIsp] = useState<string | undefined>(() => searchParams.get('isp') || undefined);
+  const [filterRegion, setFilterRegion] = useState(() => searchParams.get('region') || '');
+  const [filterFrozen, setFilterFrozen] = useState<string | undefined>(() => searchParams.get('isFrozen') || undefined);
+  const [filterSubscription, setFilterSubscription] = useState<string | undefined>(() => searchParams.get('subscriptionId') || undefined);
+  const [sortBy, setSortBy] = useState<string>(() => searchParams.get('sortBy') || 'id');
+  const [sortOrder, setSortOrder] = useState<'ASC' | 'DESC'>(() => (searchParams.get('sortOrder') === 'DESC' ? 'DESC' : 'ASC'));
 
   // Selected Rows
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
   const [filtersExpanded, setFiltersExpanded] = useState(false);
   const [testingSourceIds, setTestingSourceIds] = useState<number[]>([]);
   const [streamStatuses, setStreamStatuses] = useState<Record<number, any>>({});
+  const [viewMode, setViewMode] = useState<'flat' | 'grouped'>(() => (searchParams.get('view') === 'grouped' ? 'grouped' : 'flat'));
+  const [groupRefreshTick, setGroupRefreshTick] = useState(0);
   const singleTestTimersRef = useRef<Record<number, ReturnType<typeof setInterval>>>({});
+  const fetchAbortRef = useRef<AbortController | null>(null);
 
   // Drawers and Modals
   const [importDrawerOpen, setImportDrawerOpen] = useState(false);
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [editingItem, setEditingItem] = useState<any>(null);
+  const [bulkCatOpen, setBulkCatOpen] = useState(false);
+  const [bulkCatValue, setBulkCatValue] = useState<string>('');
+  const [cleanupOpen, setCleanupOpen] = useState(false);
+  const [cleanupOnlyFrozen, setCleanupOnlyFrozen] = useState(true);
+  const [cleanupCount, setCleanupCount] = useState<number | null>(null);
+  const [cleanupLoading, setCleanupLoading] = useState(false);
 
   // Preview
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -73,19 +73,51 @@ export default function Sources() {
   const [form] = Form.useForm();
   const [importForm] = Form.useForm();
 
-  // Load Data
-  const fetchData = async (options: { showLoading?: boolean; page?: number; pageSize?: number; filters?: any } = {}) => {
+  // Sync active filter/sort/view state to URL query
+  useEffect(() => {
+    const next = new URLSearchParams();
+    if (page > 1) next.set('page', String(page));
+    if (pageSize !== 10) next.set('pageSize', String(pageSize));
+    if (searchName) next.set('name', searchName);
+    if (filterCategory) next.set('category', filterCategory);
+    if (filterStatus) next.set('status', filterStatus);
+    if (filterIpv) next.set('ipvType', filterIpv);
+    if (filterOrigin) next.set('origin', filterOrigin);
+    if (filterIsp) next.set('isp', filterIsp);
+    if (filterRegion) next.set('region', filterRegion);
+    if (filterFrozen) next.set('isFrozen', filterFrozen);
+    if (filterSubscription) next.set('subscriptionId', filterSubscription);
+    if (sortBy !== 'id') next.set('sortBy', sortBy);
+    if (sortOrder !== 'ASC') next.set('sortOrder', sortOrder);
+    if (viewMode === 'grouped') next.set('view', 'grouped');
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, pageSize, searchName, filterCategory, filterStatus, filterIpv, filterOrigin, filterIsp, filterRegion, filterFrozen, filterSubscription, sortBy, sortOrder, viewMode]);
+
+  // Load Data (with AbortController race protection)
+  const fetchData = async (options: { showLoading?: boolean; page?: number; pageSize?: number; filters?: any; sortBy?: string; sortOrder?: 'ASC' | 'DESC' } = {}) => {
     const { showLoading = true, filters: filterOverrides = {} } = options;
     const requestPage = options.page ?? page;
     const requestPageSize = options.pageSize ?? pageSize;
     const pickFilter = (key: string, fallback: any) => (
       Object.prototype.hasOwnProperty.call(filterOverrides, key) ? filterOverrides[key] : fallback
     );
+
+    if (fetchAbortRef.current) {
+      fetchAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+
     if (showLoading) setLoading(true);
     try {
       const params: any = {
         page: requestPage,
         pageSize: requestPageSize,
+        sortBy: options.sortBy ?? sortBy,
+        sortOrder: options.sortOrder ?? sortOrder,
         name: pickFilter('name', searchName),
         category: pickFilter('category', filterCategory),
         status: pickFilter('status', filterStatus),
@@ -97,17 +129,21 @@ export default function Sources() {
         subscriptionId: pickFilter('subscriptionId', filterSubscription)
       };
 
-      const res = await api.get('/api/sources', { params });
+      const res = await api.get('/api/sources', { params, signal: controller.signal });
       setData(res.data.items);
       setTotal(res.data.total);
       setFilters(res.data.filters);
       loadStreamStatuses();
       return res.data.items;
-    } catch {
+    } catch (err: any) {
+      if (err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError') return [];
       message.error('加载直播源失败');
       return [];
     } finally {
-      if (showLoading) setLoading(false);
+      if (fetchAbortRef.current === controller) {
+        fetchAbortRef.current = null;
+        if (showLoading) setLoading(false);
+      }
     }
   };
 
@@ -125,12 +161,13 @@ export default function Sources() {
     fetchData();
   // Search text is submitted explicitly by the filter button.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pageSize, filterCategory, filterStatus, filterIpv, filterOrigin, filterIsp, filterFrozen, filterSubscription]);
+  }, [page, pageSize, sortBy, sortOrder, filterCategory, filterStatus, filterIpv, filterOrigin, filterIsp, filterFrozen, filterSubscription]);
 
   useEffect(() => {
     const timers = singleTestTimersRef.current;
     return () => {
       Object.values(timers).forEach(clearInterval);
+      if (fetchAbortRef.current) fetchAbortRef.current.abort();
     };
   }, []);
 
@@ -210,8 +247,10 @@ export default function Sources() {
     setFilterRegion('');
     setFilterFrozen(undefined);
     setFilterSubscription(undefined);
+    setSortBy('id');
+    setSortOrder('ASC');
     setPage(1);
-    fetchData({ page: 1, filters: resetFilters });
+    fetchData({ page: 1, filters: resetFilters, sortBy: 'id', sortOrder: 'ASC' });
   };
 
   const resetPageAndSetFilter = <T,>(setter: (value: T) => void) => (value: T) => {
@@ -328,10 +367,71 @@ export default function Sources() {
     }
   };
 
+  const handleBulkDefrost = async () => {
+    if (selectedRowKeys.length === 0) return;
+    try {
+      const res = await api.post('/api/sources/defrost', { ids: selectedRowKeys });
+      message.success(res.data?.message || '已解冻选中直播源');
+      setSelectedRowKeys([]);
+      fetchData({ showLoading: false });
+    } catch (err: any) {
+      message.error(err.response?.data?.error || '批量解冻失败');
+    }
+  };
+
+  const handleBulkCategorySubmit = async () => {
+    if (selectedRowKeys.length === 0 || !bulkCatValue.trim()) {
+      message.warning('请输入目标分组名称');
+      return;
+    }
+    try {
+      const res = await api.post('/api/sources/bulk-category', {
+        ids: selectedRowKeys,
+        category: bulkCatValue.trim()
+      });
+      message.success(res.data?.message || '批量修改分组成功');
+      setBulkCatOpen(false);
+      setBulkCatValue('');
+      setSelectedRowKeys([]);
+      fetchData({ showLoading: false });
+    } catch (err: any) {
+      message.error(err.response?.data?.error || '批量修改分组失败');
+    }
+  };
+
+  const openCleanupModal = async (onlyFrozen = true) => {
+    setCleanupOnlyFrozen(onlyFrozen);
+    setCleanupOpen(true);
+    setCleanupCount(null);
+    setCleanupLoading(true);
+    try {
+      const res = await api.post('/api/sources/cleanup-inactive', { dryRun: true, onlyFrozen });
+      setCleanupCount(res.data?.count ?? 0);
+    } catch (err: any) {
+      message.error(err.response?.data?.error || '预览清理数量失败');
+    } finally {
+      setCleanupLoading(false);
+    }
+  };
+
+  const confirmCleanupInactive = async () => {
+    setCleanupLoading(true);
+    try {
+      const res = await api.post('/api/sources/cleanup-inactive', { dryRun: false, onlyFrozen: cleanupOnlyFrozen });
+      message.success(res.data?.message || '清理完成');
+      setCleanupOpen(false);
+      fetchData();
+      setGroupRefreshTick(t => t + 1);
+    } catch (err: any) {
+      message.error(err.response?.data?.error || '清理失败');
+    } finally {
+      setCleanupLoading(false);
+    }
+  };
+
   const copyHlsUrl = (record: any) => {
     const url = `${window.location.origin}/stream/hls/${record.id}/index.m3u8?autostart=1`;
-    navigator.clipboard.writeText(url);
-    message.success('HLS 推流地址已复制');
+    copyText(url, 'HLS 推流地址已复制');
   };
 
   // Single delete
@@ -410,6 +510,7 @@ export default function Sources() {
       setEditModalOpen(false);
       fetchData();
     } catch (err: any) {
+      if (err?.errorFields) return;
       const errMsg = err.response?.data?.error || '保存失败';
       message.error(errMsg);
     }
@@ -428,6 +529,7 @@ export default function Sources() {
       importForm.resetFields();
       fetchData();
     } catch (err: any) {
+      if (err?.errorFields) return;
       const errMsg = err.response?.data?.error || '导入失败';
       message.error(errMsg);
     }
@@ -447,9 +549,22 @@ export default function Sources() {
 
   // Utility to copy url
   const copyToClipboard = (text: string) => {
-    navigator.clipboard.writeText(text);
-    message.success('流链接已复制到剪贴板');
+    copyText(text, '流链接已复制到剪贴板');
   };
+
+  const handleMarkInactiveFromPreview = async (record: any) => {
+    if (!record?.id) return;
+    try {
+      const res = await api.patch(`/api/sources/${record.id}/status`, { status: 'inactive' });
+      message.success(res.data?.message || '已标记为失效');
+      fetchData({ showLoading: false });
+      setGroupRefreshTick(t => t + 1);
+    } catch (err: any) {
+      message.error(err.response?.data?.error || '标记失败');
+    }
+  };
+
+  const previewIndex = previewRecord ? data.findIndex(item => item.id === previewRecord.id) : -1;
 
   // Table columns definition
   const columns = [
@@ -459,6 +574,8 @@ export default function Sources() {
       key: 'name',
       align: 'center' as const,
       width: 140,
+      sorter: true,
+      sortOrder: sortBy === 'name' ? (sortOrder === 'ASC' ? 'ascend' as const : 'descend' as const) : null,
       render: (text: string, record: any) => {
         const isFrozen = isFutureBeijingTime(record.frozen_until);
         return (
@@ -515,6 +632,8 @@ export default function Sources() {
       key: 'status',
       align: 'center' as const,
       width: 85,
+      sorter: true,
+      sortOrder: sortBy === 'status' ? (sortOrder === 'ASC' ? 'ascend' as const : 'descend' as const) : null,
       render: (status: string) => {
         if (status === 'active') return <Badge status="success" text="有效" />;
         if (status === 'inactive') return <Badge status="error" text="失效" />;
@@ -539,6 +658,8 @@ export default function Sources() {
       key: 'delay',
       align: 'center' as const,
       width: 80,
+      sorter: true,
+      sortOrder: sortBy === 'delay' ? (sortOrder === 'ASC' ? 'ascend' as const : 'descend' as const) : null,
       render: (val: number, record: any) => {
         if (val === undefined || val === null || val === -1 || record.status === 'unknown') return <Text type="secondary">-</Text>;
         return <Text type={val > 300 ? 'warning' : 'success'}>{val} ms</Text>;
@@ -550,6 +671,8 @@ export default function Sources() {
       key: 'speed',
       align: 'center' as const,
       width: 95,
+      sorter: true,
+      sortOrder: sortBy === 'speed' ? (sortOrder === 'ASC' ? 'ascend' as const : 'descend' as const) : null,
       render: (val: number, record: any) => {
         if (val === undefined || val === null || !val || record.status === 'unknown') return <Text type="secondary">-</Text>;
         return <Text strong>{val.toFixed(2)} MB/s</Text>;
@@ -598,6 +721,8 @@ export default function Sources() {
       align: 'center' as const,
       width: 105,
       responsive: ['lg'] as any,
+      sorter: true,
+      sortOrder: sortBy === 'last_tested_at' ? (sortOrder === 'ASC' ? 'ascend' as const : 'descend' as const) : null,
       render: (val: string) => {
         if (!val) return <Text type="secondary">-</Text>;
         return <Text type="secondary" style={{ fontSize: 11 }}>{formatBeijingTime(val)}</Text>;
@@ -660,6 +785,9 @@ export default function Sources() {
           </Button>
           <Button icon={<ImportOutlined />} onClick={() => setImportDrawerOpen(true)}>
             导入
+          </Button>
+          <Button onClick={() => openCleanupModal(true)}>
+            清理失效
           </Button>
           <Popconfirm
             title="确定要对所有直播源进行一键去重吗？"
@@ -789,13 +917,33 @@ export default function Sources() {
           {/* Action Buttons */}
           <Col xs={12} md={6} className="filter-action-col">
             <Space wrap>
-              <Button type="primary" onClick={handleSearch}>筛选</Button>
-              <Button onClick={handleReset}>重置</Button>
+              <Button type="primary" onClick={() => { handleSearch(); setGroupRefreshTick(t => t + 1); }}>筛选</Button>
+              <Button onClick={() => { handleReset(); setGroupRefreshTick(t => t + 1); }}>重置</Button>
+              <Segmented
+                size="small"
+                value={viewMode}
+                onChange={(v) => setViewMode(v as 'flat' | 'grouped')}
+                options={[
+                  { label: '平铺线路', value: 'flat' },
+                  { label: '按频道聚合', value: 'grouped' }
+                ]}
+              />
             </Space>
           </Col>
         </Row>
       </Card>
 
+      {viewMode === 'grouped' ? (
+        <ChannelGroupsView
+          mode="original"
+          searchName={searchName}
+          category={filterCategory}
+          status={filterStatus}
+          refreshTick={groupRefreshTick}
+          onPreview={(line) => { setPreviewRecord(line); setPreviewOpen(true); }}
+        />
+      ) : (
+        <>
       {/* Bulk Operations Toolbar */}
       {selectedRowKeys.length > 0 && (
         <div className="bulk-toolbar animate-fade-in">
@@ -815,6 +963,12 @@ export default function Sources() {
             </Button>
             <Button size="small" onClick={() => handleBulkEnableStream(false)}>
               移出推流订阅
+            </Button>
+            <Button size="small" onClick={() => { setBulkCatValue(''); setBulkCatOpen(true); }}>
+              批量改分组
+            </Button>
+            <Button size="small" onClick={handleBulkDefrost}>
+              批量解冻
             </Button>
             <Popconfirm title="确定要删除选中的直播源吗？" onConfirm={handleBulkDelete}>
               <Button danger size="small" icon={<DeleteOutlined />}>
@@ -837,15 +991,24 @@ export default function Sources() {
             dataSource={data}
             rowKey="id"
             loading={loading}
+            onChange={(pag, _filters, sorter: any) => {
+              if (pag.current && pag.current !== page) setPage(pag.current);
+              if (pag.pageSize && pag.pageSize !== pageSize) setPageSize(pag.pageSize);
+              if (sorter && !Array.isArray(sorter)) {
+                if (sorter.order && sorter.field) {
+                  setSortBy(String(sorter.field));
+                  setSortOrder(sorter.order === 'descend' ? 'DESC' : 'ASC');
+                } else {
+                  setSortBy('id');
+                  setSortOrder('ASC');
+                }
+              }
+            }}
             pagination={{
               current: page,
               pageSize,
               total,
-              showSizeChanger: true,
-              onChange: (p, ps) => {
-                setPage(p);
-                setPageSize(ps);
-              }
+              showSizeChanger: true
             }}
             scroll={{ x: 'max-content' }}
           />
@@ -907,18 +1070,7 @@ export default function Sources() {
 
               <div 
                 onClick={() => copyToClipboard(record.url)}
-                className="url-clickable-cell"
-                style={{ 
-                  fontSize: '11px', 
-                  background: 'rgba(255,255,255,0.02)', 
-                  padding: '4px 8px', 
-                  borderRadius: '4px',
-                  border: '1px solid rgba(255,255,255,0.04)',
-                  overflow: 'hidden', 
-                  textOverflow: 'ellipsis', 
-                  whiteSpace: 'nowrap',
-                  marginBottom: 8
-                }}
+                className="url-clickable-cell mobile-url-box"
               >
                 {record.url}
               </div>
@@ -966,6 +1118,8 @@ export default function Sources() {
           />
         </div>
       </div>
+        </>
+      )}
 
       {/* Manual Add / Edit Modal */}
       <Modal
@@ -1017,7 +1171,7 @@ export default function Sources() {
       <Drawer
         title="批量导入直播源"
         placement="right"
-        size={window.innerWidth > 768 ? 580 : '100%'}
+        size={580}
         onClose={() => setImportDrawerOpen(false)}
         open={importDrawerOpen}
         extra={
@@ -1065,6 +1219,7 @@ export default function Sources() {
       {/* Video Preview Modal */}
       <VideoPreviewModal
         open={previewOpen}
+        sourceId={previewRecord?.id}
         url={
           previewRecord?.url?.includes('.flv') || previewRecord?.channel_id?.startsWith('fengshows-')
             ? `/stream/flv/${previewRecord.id}`
@@ -1072,7 +1227,65 @@ export default function Sources() {
         }
         title={previewRecord ? `${previewRecord.name} — 预览` : '频道预览'}
         onClose={() => { setPreviewOpen(false); setPreviewRecord(null); }}
+        hasPrev={previewIndex > 0}
+        hasNext={previewIndex >= 0 && previewIndex < data.length - 1}
+        onPrev={() => { if (previewIndex > 0) setPreviewRecord(data[previewIndex - 1]); }}
+        onNext={() => { if (previewIndex >= 0 && previewIndex < data.length - 1) setPreviewRecord(data[previewIndex + 1]); }}
+        onRetest={previewRecord ? () => handleTestSingle(previewRecord) : undefined}
+        retesting={Boolean(previewRecord && testingSourceIds.includes(previewRecord.id))}
+        onMarkInactive={previewRecord ? () => handleMarkInactiveFromPreview(previewRecord) : undefined}
       />
+
+      {/* Bulk Category Modal */}
+      <Modal
+        title={`批量修改分组（已选 ${selectedRowKeys.length} 项）`}
+        open={bulkCatOpen}
+        onOk={handleBulkCategorySubmit}
+        onCancel={() => setBulkCatOpen(false)}
+        okText="应用分组"
+        cancelText="取消"
+      >
+        <Select
+          mode="tags"
+          maxCount={1}
+          style={{ width: '100%', marginTop: 8 }}
+          placeholder="选择或输入目标分组名称"
+          value={bulkCatValue ? [bulkCatValue] : []}
+          onChange={(vals) => setBulkCatValue(Array.isArray(vals) ? (vals[0] || '') : '')}
+        >
+          {(filters.categories || []).map((c: string) => (
+            <Select.Option key={c} value={c}>{c}</Select.Option>
+          ))}
+        </Select>
+      </Modal>
+
+      {/* Cleanup Inactive Sources Modal with Dry-Run Count Preview */}
+      <Modal
+        title="清理失效直播源"
+        open={cleanupOpen}
+        onOk={confirmCleanupInactive}
+        onCancel={() => setCleanupOpen(false)}
+        okText={cleanupCount !== null ? `确认删除 ${cleanupCount} 条` : '确认删除'}
+        okButtonProps={{ danger: true, disabled: !cleanupCount, loading: cleanupLoading }}
+        cancelText="取消"
+      >
+        <Space orientation="vertical" size="middle" style={{ width: '100%', marginTop: 8 }}>
+          <Segmented
+            block
+            value={cleanupOnlyFrozen ? 'frozen' : 'all'}
+            onChange={(val) => openCleanupModal(val === 'frozen')}
+            options={[
+              { label: '仅冷冻且失效源（安全推荐）', value: 'frozen' },
+              { label: '全部失效源', value: 'all' }
+            ]}
+          />
+          <Text type="secondary">
+            {cleanupLoading && cleanupCount === null
+              ? '正在统计命中数量...'
+              : `当前共匹配到 ${cleanupCount ?? 0} 条${cleanupOnlyFrozen ? '冷冻且失效' : '失效'}直播源。删除后不可恢复，但若订阅源仍包含这些 URL，下次同步时仍会重新拉回。`}
+          </Text>
+        </Space>
+      </Modal>
     </Space>
   );
 }

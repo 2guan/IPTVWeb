@@ -37,3 +37,7 @@ Thumbs.db
 # Upstream/reference project intentionally excluded from this repository
 iptv-api/
 
+# Exported Docker image archives
+*.tar
+*.tar.gz
+

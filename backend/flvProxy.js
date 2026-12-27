@@ -129,17 +129,22 @@ export async function handleFlvProxyRoute(req, res) {
   let streamUrl = source.url;
 
   // On-demand dynamic token refresh for Fengshows channels
-  if (source.channel_id?.startsWith('fengshows-')) {
-    try {
-      const freshUrl = await requestFengshowsLiveUrl(source.channel_id);
-      if (freshUrl) {
-        streamUrl = freshUrl;
-        try {
-          run('UPDATE sources SET url = ? WHERE id = ?', freshUrl, source.id);
-        } catch {}
+  if (source.channel_id?.startsWith('fengshows-') || /fengshows\.(cn|com)/i.test(source.url || '')) {
+    const channelHint = source.channel_id?.startsWith('fengshows-')
+      ? source.channel_id
+      : (source.name?.includes('资讯') ? 'fengshows-info' : source.name?.includes('中文') ? 'fengshows-chinese' : source.name?.includes('香港') ? 'fengshows-hongkong' : '');
+    if (channelHint) {
+      try {
+        const freshUrl = await requestFengshowsLiveUrl(channelHint);
+        if (freshUrl) {
+          streamUrl = freshUrl;
+          try {
+            run('UPDATE sources SET url = ? WHERE id = ?', freshUrl, source.id);
+          } catch {}
+        }
+      } catch (err) {
+        console.warn(`[FlvProxy] Dynamic refresh for Fengshows (${source.name}/${channelHint}) failed:`, err.message);
       }
-    } catch (err) {
-      console.warn('[FlvProxy] Dynamic refresh for Fengshows failed:', err.message);
     }
   }
 

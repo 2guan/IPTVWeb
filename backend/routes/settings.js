@@ -6,9 +6,16 @@ import { updateScheduler } from '../scheduler.js';
 import { exportBackup, importBackup, rollbackBackup, hasRollbackSnapshot } from '../configBackup.js';
 import { verifyYangshipinCookie } from '../extractors/yangshipin.js';
 import { verifyFengshowsToken } from '../extractors/fengshows.js';
+import { getCredentialHealthSnapshot, runCredentialHealthCheck } from '../credentialHealth.js';
+import { SECRET_SETTING_KEYS, maskSecret, isMaskedValue } from '../config.js';
+import { bumpPlaylistVersion } from '../utils/cache.js';
+import { DEFAULT_LLM_OPTIMIZE_PROMPT } from '../defaults.js';
+import { fetchWithTimeout } from '../utils/http.js';
+import { getLogs, clearLogs } from '../utils/logger.js';
+import { listDbBackups, backupDatabase } from '../utils/dbBackup.js';
 
 const router = express.Router();
-const CRON_SETTING_KEYS = ['syncCron', 'testCron', 'epgCron', 'optimizeCron'];
+const CRON_SETTING_KEYS = ['syncCron', 'testCron', 'epgCron', 'optimizeCron', 'credentialHealthCron'];
 
 function readCronSettings() {
   const rows = query(
@@ -19,21 +26,107 @@ function readCronSettings() {
   return Object.fromEntries(CRON_SETTING_KEYS.map(key => [key, values[key] || '']));
 }
 
-// 1. Get system settings
-router.get('/', authenticateToken, (req, res) => {
+// 0. Non-admin-safe metadata needed by Publish page
+router.get('/public', authenticateToken, (req, res) => {
+  try {
+    const rows = query(
+      "SELECT key, value FROM settings WHERE key IN ('exportToken', 'llmDefaultMode', 'defaultExportFormat')"
+    );
+    const map = Object.fromEntries(rows.map(r => [r.key, r.value || '']));
+    res.json({
+      exportToken: map.exportToken || '',
+      llmDefaultMode: map.llmDefaultMode || 'original',
+      defaultExportFormat: map.defaultExportFormat || 'm3u'
+    });
+  } catch (error) {
+    res.status(500).json({ error: '获取公开配置失败: ' + error.message });
+  }
+});
+
+// 0b. Restore built-in default LLM prompt
+router.get('/default-prompt', authenticateToken, requireAdmin, (req, res) => {
+  res.json({ prompt: DEFAULT_LLM_OPTIMIZE_PROMPT });
+});
+
+// 0c. Test LLM endpoint connectivity
+router.post('/test-llm', authenticateToken, requireAdmin, async (req, res) => {
+  try {
+    let { llmApiKey, llmBaseUrl, llmModelName } = req.body || {};
+    const storedRows = query(
+      "SELECT key, value FROM settings WHERE key IN ('llmApiKey', 'llmBaseUrl', 'llmModelName')"
+    );
+    const stored = Object.fromEntries(storedRows.map(r => [r.key, r.value || '']));
+
+    if (!llmApiKey || isMaskedValue(llmApiKey)) llmApiKey = stored.llmApiKey || '';
+    if (!llmBaseUrl) llmBaseUrl = stored.llmBaseUrl || '';
+    if (!llmModelName) llmModelName = stored.llmModelName || '';
+
+    llmBaseUrl = String(llmBaseUrl).trim().replace(/\/+$/, '');
+    llmModelName = String(llmModelName).trim();
+
+    if (!llmApiKey || !llmBaseUrl || !llmModelName) {
+      return res.status(400).json({ error: '请先填写完整的 API Key、Base URL 和模型名称' });
+    }
+
+    const endpoint = llmBaseUrl.endsWith('/chat/completions')
+      ? llmBaseUrl
+      : `${llmBaseUrl}/chat/completions`;
+
+    const started = Date.now();
+    const response = await fetchWithTimeout(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${llmApiKey}`
+      },
+      body: JSON.stringify({
+        model: llmModelName,
+        messages: [{ role: 'user', content: '回复 OK 即可' }],
+        max_tokens: 10,
+        temperature: 0
+      })
+    }, 15_000);
+
+    const latencyMs = Date.now() - started;
+    const text = await response.text();
+    if (!response.ok) {
+      return res.status(400).json({
+        error: `大模型接口返回 HTTP ${response.status}：${text.slice(0, 200)}`
+      });
+    }
+
+    let data = {};
+    try { data = JSON.parse(text); } catch {}
+    const reply = data?.choices?.[0]?.message?.content?.trim() || '连接成功';
+    res.json({ ok: true, latencyMs, reply: reply.slice(0, 80), message: `连接成功（${latencyMs} ms）` });
+  } catch (error) {
+    res.status(400).json({ error: `连接失败：${error.message}` });
+  }
+});
+
+// 1. Get system settings (admin only; secrets are masked)
+router.get('/', authenticateToken, requireAdmin, (req, res) => {
   try {
     const rows = query('SELECT key, value FROM settings');
-    const settings = Object.fromEntries(rows.map(r => [r.key, r.value]));
+    const settings = {};
+    for (const r of rows) {
+      if (SECRET_SETTING_KEYS.has(r.key)) {
+        settings[r.key] = maskSecret(r.value);
+        settings[`${r.key}_isSet`] = Boolean(String(r.value || '').trim());
+      } else {
+        settings[r.key] = r.value;
+      }
+    }
     res.json(settings);
   } catch (error) {
     res.status(500).json({ error: '获取设置失败: ' + error.message });
   }
 });
 
-// 2. Save system settings
-router.post('/', authenticateToken, (req, res) => {
+// 2. Save system settings (admin only; preserves existing secret when masked placeholder submitted)
+router.post('/', authenticateToken, requireAdmin, (req, res) => {
   const settingsData = req.body;
-  if (!settingsData || typeof settingsData !== 'object') {
+  if (!settingsData || typeof settingsData !== 'object' || Array.isArray(settingsData)) {
     return res.status(400).json({ error: '无效的设置数据' });
   }
 
@@ -45,6 +138,10 @@ router.post('/', authenticateToken, (req, res) => {
     db.exec('BEGIN TRANSACTION');
     try {
       for (const [key, value] of Object.entries(settingsData)) {
+        if (key.endsWith('_isSet')) continue;
+        if (!/^[a-zA-Z0-9_]{1,64}$/.test(key)) continue;
+        // Skip overwriting secret if UI sent back the masked placeholder
+        if (SECRET_SETTING_KEYS.has(key) && isMaskedValue(value)) continue;
         insertStmt.run(key, (value ?? '').toString());
       }
       db.exec('COMMIT');
@@ -52,6 +149,8 @@ router.post('/', authenticateToken, (req, res) => {
       db.exec('ROLLBACK');
       throw dbErr;
     }
+
+    bumpPlaylistVersion();
 
     const newCrons = readCronSettings();
     if (CRON_SETTING_KEYS.some(key => oldCrons[key] !== newCrons[key])) {
@@ -133,8 +232,8 @@ router.delete('/users/:id', authenticateToken, requireAdmin, (req, res) => {
   }
 });
 
-// 7. Export full configuration backup JSON
-router.get('/backup/export', authenticateToken, (req, res) => {
+// 7. Export full configuration backup JSON (admin only)
+router.get('/backup/export', authenticateToken, requireAdmin, (req, res) => {
   try {
     const backup = exportBackup();
     const filename = `iptv-backup-${new Date().toISOString().slice(0, 10)}.json`;
@@ -146,7 +245,7 @@ router.get('/backup/export', authenticateToken, (req, res) => {
   }
 });
 
-router.get('/backup', authenticateToken, (req, res) => {
+router.get('/backup', authenticateToken, requireAdmin, (req, res) => {
   try {
     const backup = exportBackup();
     res.json(backup);
@@ -185,7 +284,7 @@ router.get('/backup/status', authenticateToken, (req, res) => {
 router.post('/verify-ysp', authenticateToken, async (req, res) => {
   try {
     let cookie = req.body?.cookie;
-    if (!cookie) {
+    if (!cookie || isMaskedValue(cookie)) {
       const row = queryOne("SELECT value FROM settings WHERE key = 'yspCookie'");
       cookie = row?.value || '';
     }
@@ -203,7 +302,7 @@ router.post('/verify-ysp', authenticateToken, async (req, res) => {
 router.post('/verify-fengshows', authenticateToken, async (req, res) => {
   try {
     let token = req.body?.token;
-    if (!token) {
+    if (!token || isMaskedValue(token)) {
       const row = queryOne("SELECT value FROM settings WHERE key = 'fengshowsToken'");
       token = row?.value || '';
     }
@@ -214,6 +313,62 @@ router.post('/verify-fengshows', authenticateToken, async (req, res) => {
     res.json(result);
   } catch (error) {
     res.status(400).json({ error: error.message || '凤凰秀凭据校验失败' });
+  }
+});
+
+// 13. Get cached credential health snapshot
+router.get('/credential-health', authenticateToken, (req, res) => {
+  try {
+    res.json(getCredentialHealthSnapshot());
+  } catch (error) {
+    res.status(500).json({ error: '获取凭据健康状态失败: ' + error.message });
+  }
+});
+
+// 14. Trigger credential health check on demand
+router.post('/credential-health/check', authenticateToken, async (req, res) => {
+  try {
+    const result = await runCredentialHealthCheck();
+    res.json(result);
+  } catch (error) {
+    res.status(500).json({ error: '执行凭据健康检查失败: ' + error.message });
+  }
+});
+
+// 15. Live redacted runtime logs (admin only)
+router.get('/logs', authenticateToken, requireAdmin, (req, res) => {
+  try {
+    const items = getLogs({
+      level: req.query.level,
+      search: req.query.search,
+      limit: req.query.limit
+    });
+    res.json({ items });
+  } catch (error) {
+    res.status(500).json({ error: '读取运行日志失败: ' + error.message });
+  }
+});
+
+router.delete('/logs', authenticateToken, requireAdmin, (req, res) => {
+  clearLogs();
+  res.json({ message: '已清空内存日志缓冲' });
+});
+
+// 16. SQLite automatic backup snapshots (admin only)
+router.get('/db-backups', authenticateToken, requireAdmin, (req, res) => {
+  try {
+    res.json({ items: listDbBackups() });
+  } catch (error) {
+    res.status(500).json({ error: '获取数据库快照列表失败: ' + error.message });
+  }
+});
+
+router.post('/db-backups/run', authenticateToken, requireAdmin, (req, res) => {
+  try {
+    const snapshot = backupDatabase({ manual: true });
+    res.json({ message: `快照已创建：${snapshot.name}`, snapshot, items: listDbBackups() });
+  } catch (error) {
+    res.status(500).json({ error: '创建数据库快照失败: ' + error.message });
   }
 });
 

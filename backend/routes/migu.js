@@ -1,7 +1,9 @@
 import express from 'express';
 import { authenticateToken } from '../middleware.js';
+import { scanGuardMiddleware } from '../clientScanGuard.js';
 import { getMiguPlaybackDetails, getMiguStatus, syncMiguBundleForSubscription, testMiguAccount } from '../migu.js';
 import { deduplicateSourcesByUrl } from '../deduplicate.js';
+import { bumpPlaylistVersion } from '../utils/cache.js';
 
 const router = express.Router();
 
@@ -9,15 +11,11 @@ function isStrictRate(req) {
   return req.query.strict_rate === '1' || req.query.strictRate === '1';
 }
 
-router.get('/play/:subscriptionId/:pid', async (req, res) => {
+router.get('/play/:subscriptionId/:pid', scanGuardMiddleware, async (req, res) => {
   try {
     const details = await getMiguPlaybackDetails(req.params.pid, req.query.rate_type, req.params.subscriptionId, {
       strictRate: isStrictRate(req)
     });
-    if (req.query.debug === '1') {
-      res.json({ ...details, protocol: new URL(details.url).protocol });
-      return;
-    }
     res.statusCode = 302;
     res.setHeader('Location', details.url);
     res.setHeader('Cache-Control', 'no-store');
@@ -30,15 +28,11 @@ router.get('/play/:subscriptionId/:pid', async (req, res) => {
   }
 });
 
-router.get('/play/:pid', async (req, res) => {
+router.get('/play/:pid', scanGuardMiddleware, async (req, res) => {
   try {
     const details = await getMiguPlaybackDetails(req.params.pid, req.query.rate_type, undefined, {
       strictRate: isStrictRate(req)
     });
-    if (req.query.debug === '1') {
-      res.json({ ...details, protocol: new URL(details.url).protocol });
-      return;
-    }
     res.statusCode = 302;
     res.setHeader('Location', details.url);
     res.setHeader('Cache-Control', 'no-store');
@@ -84,6 +78,7 @@ router.post('/sync', authenticateToken, async (req, res) => {
     }
     const result = await syncMiguBundleForSubscription(subscriptionId);
     const deduplicated = deduplicateSourcesByUrl();
+    bumpPlaylistVersion();
     const { channels, sports } = result;
     res.json({
       message: `咪咕源同步完成，频道 ${channels.total} 个，体育赛事 ${sports.total} 个；已全量去重，清理 ${deduplicated.deleted} 个重复 URL。`,

@@ -6,6 +6,7 @@ import { run, query } from './db.js';
 import { lookupIP } from './geoip.js';
 import { BEIJING_NOW_SQL, formatBeijingIsoAfterHours } from './time.js';
 import { buildStreamHeaders as buildSourceStreamHeaders } from './playlist.js';
+import { bumpPlaylistVersion } from './utils/cache.js';
 
 const execFilePromise = util.promisify(execFile);
 const BALANCED_SPEED_SAMPLE_MAX_BYTES = 1024 * 1024;
@@ -905,6 +906,7 @@ export async function runTestOnSources(sourcesList) {
     clearTimeout(watchdogTimer);
     testStatus.running = false;
     testStatus.currentItem = '';
+    bumpPlaylistVersion();
     console.log(`Test task completed. Total: ${testStatus.total}, Success: ${testStatus.successCount}, Failed: ${testStatus.failedCount}`);
   });
 }

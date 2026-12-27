@@ -2,9 +2,18 @@ import express from 'express';
 import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
-import { initDb } from './db.js';
+import { installLogBuffer } from './utils/logger.js';
+
+installLogBuffer();
+
+import db, { initDb, queryOne } from './db.js';
 import { initGeoIP } from './geoip.js';
-import { initScheduler } from './scheduler.js';
+import { initScheduler, stopScheduler } from './scheduler.js';
+import { LOGOS_DIR, PORT } from './config.js';
+import { testStatus } from './tester.js';
+import { syncStatus } from './sync.js';
+import { epgSyncStatus } from './epg.js';
+import { optimizerStatus } from './optimizer.js';
 
 // Routers
 import authRouter from './routes/auth.js';
@@ -16,19 +25,51 @@ import exportRouter from './routes/export.js';
 import optimizerRouter from './routes/optimizer.js';
 import miguRouter from './routes/migu.js';
 import streamsRouter from './routes/streams.js';
-import { HLS_ROOT, hlsIndexHandler, initStreamIdleMonitor, touchStreamFromPath } from './streamer.js';
+import { HLS_ROOT, hlsIndexHandler, initStreamIdleMonitor, touchStreamFromPath, stopAllStreams, getStreamStatuses } from './streamer.js';
 import { scanGuardMiddleware } from './clientScanGuard.js';
 import { ensureLogoIndex } from './logoLibrary.js';
 import { handleHlsProxyIndex, handleHlsProxySegment } from './hlsProxy.js';
 import { handleFlvProxyRoute } from './flvProxy.js';
 
 const app = express();
-const PORT = process.env.PORT || 4010;
+app.set('trust proxy', 1);
+
+// Security headers
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
 
 // Enable CORS for API development
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+// Health check endpoint (for Docker HEALTHCHECK / monitoring)
+app.get('/api/health', (req, res) => {
+  try {
+    queryOne('SELECT 1 AS ok');
+    const mem = process.memoryUsage();
+    const activeStreams = (getStreamStatuses?.() || []).filter(s => s?.running).length;
+    res.json({
+      status: 'ok',
+      uptimeSec: Math.round(process.uptime()),
+      memoryMB: Math.round(mem.rss / 1024 / 1024),
+      activeStreams,
+      tasks: {
+        testing: Boolean(testStatus.running),
+        syncing: Boolean(syncStatus.running),
+        epgSyncing: Boolean(epgSyncStatus.running),
+        optimizing: Boolean(optimizerStatus.running)
+      },
+      ts: new Date().toISOString()
+    });
+  } catch (err) {
+    res.status(503).json({ status: 'error', error: err.message });
+  }
+});
 
 // 1. Initialize DB and Services
 console.log('Initializing IPTV Management System backend...');
@@ -48,11 +89,10 @@ startServices().catch(err => {
 });
 
 // Host local custom logos if any
-const logosPath = path.resolve('./data/logos');
-if (!fs.existsSync(logosPath)) {
-  fs.mkdirSync(logosPath, { recursive: true });
+if (!fs.existsSync(LOGOS_DIR)) {
+  fs.mkdirSync(LOGOS_DIR, { recursive: true });
 }
-app.use('/logos', express.static(logosPath));
+app.use('/logos', express.static(LOGOS_DIR));
 
 // 2. Bind Public Export/Subscription Router directly to root '/'
 app.use('/', exportRouter);
@@ -86,15 +126,23 @@ app.use('/stream/proxy', scanGuardMiddleware);
 app.get('/stream/proxy/:sourceId/index.m3u8', handleHlsProxyIndex);
 app.get('/stream/proxy/:sourceId/segment/:segKey', handleHlsProxySegment);
 
-// HTTP-FLV Zero-Transcode Streaming Proxy
-app.get('/stream/flv/:sourceId', handleFlvProxyRoute);
+// HTTP-FLV Zero-Transcode Streaming Proxy (with scan guard)
+app.get('/stream/flv/:sourceId', scanGuardMiddleware, handleFlvProxyRoute);
 
 // 4. Host static files for frontend build
 const publicPath = path.resolve('./public');
 if (!fs.existsSync(publicPath)) {
   fs.mkdirSync(publicPath, { recursive: true });
 }
-app.use(express.static(publicPath));
+app.use(express.static(publicPath, {
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith('index.html')) {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    }
+  }
+}));
 
 // 5. Fallback for React Router single page app
 app.get('*', (req, res, next) => {
@@ -104,13 +152,42 @@ app.get('*', (req, res, next) => {
   }
   const indexPath = path.join(publicPath, 'index.html');
   if (fs.existsSync(indexPath)) {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.sendFile(indexPath);
   } else {
     res.send('IPTV Admin Backend is running. Frontend static index.html not found under ./public');
   }
 });
 
+// Global Express error handler
+app.use((err, req, res, _next) => {
+  console.error('[Server] Unhandled error:', err?.message || err);
+  if (res.headersSent) return;
+  res.status(err?.status || 500).json({ error: err?.message || '服务器内部错误' });
+});
+
 // Start listening
-app.listen(PORT, '0.0.0.0', () => {
+const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`IPTV Management backend is listening on http://0.0.0.0:${PORT}`);
 });
+
+// Graceful shutdown for Docker stop / SIGTERM / SIGINT
+let shuttingDown = false;
+function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[Server] Received ${signal}, shutting down gracefully...`);
+  try { stopScheduler(); } catch {}
+  try { stopAllStreams(); } catch {}
+  server.close(() => {
+    try { db.close(); } catch {}
+    process.exit(0);
+  });
+  setTimeout(() => {
+    try { db.close(); } catch {}
+    process.exit(0);
+  }, 5000).unref();
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));

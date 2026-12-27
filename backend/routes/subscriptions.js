@@ -3,6 +3,8 @@ import { run, query, queryOne } from '../db.js';
 import { authenticateToken } from '../middleware.js';
 import { syncSubscription, syncAllSubscriptions, syncStatus } from '../sync.js';
 import { syncOfficialExtractors } from '../extractors/index.js';
+import { maskSecret, isMaskedValue } from '../config.js';
+import { bumpPlaylistVersion } from '../utils/cache.js';
 
 const router = express.Router();
 
@@ -59,10 +61,14 @@ function normalizeSubscriptionPayload(body) {
   };
 }
 
-// Get all subscriptions
+// Get all subscriptions (mask migu_token)
 router.get('/', authenticateToken, (req, res) => {
   try {
-    const list = query('SELECT * FROM subscriptions ORDER BY id DESC');
+    const list = query('SELECT * FROM subscriptions ORDER BY id DESC').map(sub => ({
+      ...sub,
+      migu_token: maskSecret(sub.migu_token),
+      migu_token_isSet: Boolean(String(sub.migu_token || '').trim())
+    }));
     res.json(list);
   } catch (error) {
     res.status(500).json({ error: '获取订阅列表失败: ' + error.message });
@@ -93,6 +99,10 @@ router.put('/:id', authenticateToken, (req, res) => {
   const { id } = req.params;
   try {
     const payload = normalizeSubscriptionPayload(req.body || {});
+    if (payload.source_type === 'migu' && isMaskedValue(payload.migu_token)) {
+      const existing = queryOne('SELECT migu_token FROM subscriptions WHERE id = ?', id);
+      payload.migu_token = existing?.migu_token || '';
+    }
     run(`
       UPDATE subscriptions 
       SET name = ?, url = ?, user_agent = ?, source_type = ?, migu_base_url = ?,
@@ -102,6 +112,7 @@ router.put('/:id', authenticateToken, (req, res) => {
     `, payload.name, payload.url, payload.user_agent, payload.source_type, payload.migu_base_url,
       payload.migu_user_id, payload.migu_token, payload.migu_rate_type, payload.migu_enable_h265,
       payload.migu_enable_hdr, payload.auto_update, id);
+    bumpPlaylistVersion();
     res.json({ message: '更新订阅成功' });
   } catch (error) {
     res.status(error instanceof ValidationError ? 400 : 500).json({ error: '更新订阅失败: ' + error.message });
